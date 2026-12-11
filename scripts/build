@@ -34,12 +34,14 @@ Examples:
   ./scripts/build host adb
   ./scripts/build host fastboot
   ./scripts/build runtime adbd.treeforge_bootstrap
+  ./scripts/build runtime adbd.treeforge_recovery_diagnostics
 
-This command ONLY builds.
+The explicit Recovery diagnostics target stages its Toolchain-owned module
+in the isolated work tree. If that tree is absent, it prepares it once.
+Do not run source preparation concurrently with this target.
 
-It does not:
-  - reconstruct source
-  - apply patches
+This command does not:
+  - modify the AOSP reference checkout
   - perform reference builds
   - clean output
   - package providers
@@ -70,6 +72,89 @@ build_product() {
 
         m -j"$JOBS" "$@"
     )
+}
+
+stage_recovery_adb_diagnostics() {
+    python3 - "$ROOT" "$TF_SOURCE" <<'__TREEFORGE_STAGE_RECOVERY_ADB__'
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+root, prepared = map(Path, sys.argv[1:])
+prepared = prepared.absolute()
+adb = prepared / "packages/modules/adb"
+marker = prepared / ".treeforge-source-ready.json"
+if prepared.resolve(strict=True) != prepared or adb.resolve(strict=True) != adb:
+    sys.exit("ERROR: unsafe prepared ADB source path")
+if not marker.is_file() or marker.is_symlink():
+    sys.exit("ERROR: unsafe Toolchain prepared-source marker")
+record = json.loads(marker.read_bytes())
+if (record.get("prepared_source") != str(prepared)
+        or record.get("android_release") != "android-15.0.0_r36"
+        or record.get("source_projects", {}).get("packages/modules/adb")
+        != "a877adddefdf011bfb5d4045919c6df3d3727ed3"):
+    sys.exit("ERROR: prepared ADB revision does not match the diagnostics target")
+reference = Path(record["aosp_source"]).resolve(strict=True)
+if prepared.is_relative_to(reference) or reference.is_relative_to(prepared):
+    sys.exit("ERROR: refusing to stage into the AOSP reference tree")
+
+def existing(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit(f"ERROR: unsafe Recovery ADB stage file: {path}")
+    return path.read_bytes()
+
+def update(path, old, new):
+    if old == new:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".tf-recovery-adb-", delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(new)
+            f.flush()
+            os.fchmod(f.fileno(), 0o644)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+block = b"""
+// BEGIN TREEFORGE RECOVERY DIAGNOSTICS BUILD-ONLY MODULE
+cc_binary {
+    name: "adbd.treeforge_recovery_diagnostics",
+    stem: "treeforge-recovery-adbd-diagnostics",
+    recovery: true,
+    compile_multilib: "64",
+    defaults: ["adbd_defaults", "libadbd_binary_dependencies"],
+    srcs: ["treeforge_recovery_adb_diagnostics.cpp"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+}
+// END TREEFORGE RECOVERY DIAGNOSTICS BUILD-ONLY MODULE
+"""
+bp = adb / "Android.bp"
+staged = adb / "treeforge_recovery_adb_diagnostics.cpp"
+old_bp, old_src = existing(bp), existing(staged)
+if old_bp is None:
+    sys.exit("ERROR: prepared ADB Blueprint is missing")
+begin = b"// BEGIN TREEFORGE RECOVERY DIAGNOSTICS BUILD-ONLY MODULE"
+if begin in old_bp:
+    if old_bp.count(begin) != 1 or not old_bp.endswith(block):
+        sys.exit("ERROR: unexpected Recovery ADB block in prepared Blueprint")
+    new_bp = old_bp
+else:
+    if old_src is not None:
+        sys.exit("ERROR: refusing to overwrite an unowned Recovery ADB source")
+    new_bp = old_bp + block
+
+new_src = (root / "tools/adb/recovery-diagnostics.cpp").read_bytes()
+update(bp, old_bp, new_bp)
+update(staged, old_src, new_src)
+__TREEFORGE_STAGE_RECOVERY_ADB__
 }
 
 MODE="${1:-}"
@@ -129,6 +214,22 @@ case "$MODE" in
         ;;
 esac
 
+SOURCE_PREPARATION=REUSED
+SOURCE_REBUILDS=0
+if [[ "$MODE" == runtime && "$TARGET_MODULE" == adbd.treeforge_recovery_diagnostics ]]; then
+    command -v flock >/dev/null || fail "flock is required for the Recovery diagnostics build"
+    command -v python3 >/dev/null || fail "python3 is required for the Recovery diagnostics build"
+    test ! -L "$ROOT/work" || fail "unsafe Toolchain work directory"
+    mkdir -p "$ROOT/work"
+    exec 9>"$ROOT/work/.treeforge-recovery-diagnostics.lock"
+    flock -x 9
+    if [[ ! -e "$TF_SOURCE" && ! -L "$TF_SOURCE" ]]; then
+        TREEFORGE_TOOLCHAIN_ROOT="$ROOT" "$SCRIPT_DIR/prepare-source"
+        SOURCE_PREPARATION=CREATED
+        SOURCE_REBUILDS=1
+    fi
+fi
+
 test -d "$TF_SOURCE" ||
     fail "prepared TreeForge source missing; run ./scripts/prepare-source"
 
@@ -137,6 +238,10 @@ test -f "$READY_MARKER" ||
 
 test -f "$TF_SOURCE/build/envsetup.sh" ||
     fail "prepared TreeForge source is incomplete"
+
+if [[ "$MODE" == runtime && "$TARGET_MODULE" == adbd.treeforge_recovery_diagnostics ]]; then
+    stage_recovery_adb_diagnostics
+fi
 
 if [[ -n "$TARGET_MODULE" ]]; then
     BUILD_MODULES=("$TARGET_MODULE")
@@ -156,7 +261,7 @@ echo "out=$SELECTED_OUT"
 echo "target=${TARGET_MODULE:-default-set}"
 echo "jobs=$JOBS"
 echo
-echo "source_preparation=REUSED"
+echo "source_preparation=$SOURCE_PREPARATION"
 echo "compiled_output=PRESERVED"
 echo "build_invocations=1"
 echo
@@ -173,7 +278,10 @@ echo "build_mode=$MODE"
 echo "build_product=$SELECTED_PRODUCT"
 echo "build_target=${TARGET_MODULE:-default-set}"
 echo "build_invocations=1"
-echo "source_rebuilds=0"
+echo "source_rebuilds=$SOURCE_REBUILDS"
+if [[ "$MODE" == runtime && "$TARGET_MODULE" == adbd.treeforge_recovery_diagnostics ]]; then
+    echo "RECOVERY_ADB_DIAGNOSTICS_BUILD=PASS USB=DISABLED PROVIDER_CREATED=NO"
+fi
 echo "reference_builds=0"
 echo "opposite_architecture_builds=0"
 echo "DEVICE TOUCHED: NO"

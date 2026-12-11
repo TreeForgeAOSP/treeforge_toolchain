@@ -1439,8 +1439,8 @@
     },
     {
       "path": "scripts/build",
-      "bytes": 3811,
-      "sha256": "9bac6fe2d06ae53c718f291e7ee8acee9b2741b86c1dced9824483ae0da5f78f"
+      "bytes": 8149,
+      "sha256": "85bbb3e76c37934e77220f7b87d30a77ed4f9b63823e93fe622548c031bd3d1b"
     },
     {
       "path": "scripts/build-busybox",
@@ -1561,6 +1561,11 @@
       "path": "tools/adb/patches/treeforge-recovery-standalone-adbd.patch",
       "bytes": 2765,
       "sha256": "2c46f6dcc36ad2ca8e687807834726353d87627ce3eb891607e70bfec6675cfe"
+    },
+    {
+      "path": "tools/adb/recovery-diagnostics.cpp",
+      "bytes": 1215,
+      "sha256": "39408f4f50eb91a8f5d86e51ec3c45b3c2c1af79fd719b93cce9130372dc0544"
     },
     {
       "path": "tools/adb/stage-chromiumos-shell-rootfs.py",
