@@ -42,7 +42,7 @@ index 966696b05b..3fd09064ac 100644
  cc_binary {
      name: "create_snapshot",
      host_supported: true,
-@@ -542,3 +575,84 @@ python_library_host {
+@@ -542,3 +575,83 @@ python_library_host {
          canonical_path_from_root: false,
      },
  }
@@ -121,7 +121,6 @@ index 966696b05b..3fd09064ac 100644
 +    shared_libs: [
 +        "libbase",
 +        "libchrome",
-+        "liblog",
 +        "libcrypto",
 +    ],
 +
