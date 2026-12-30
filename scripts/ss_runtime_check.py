@@ -60,7 +60,9 @@ def verify(folder, name, selection):
         need(deps == sorted(item["Needed"] or []), "dependency drift: " + rel)
         interp = re.findall(r"Requesting program interpreter: ([^\]]+)", info)
         need(interp == ([] if key else ["/system/bin/linker64"]), "interpreter drift: " + rel)
-        if key and not loader:
+        # Bionic's interpreter is also the ELF provider for ld-android.so.
+        # Verify its actual SONAME rather than trusting just the SS manifest.
+        if key:
             need(re.findall(r"\(SONAME\).*?\[([^\]]+)\]", info) == [key], "SONAME drift: " + rel)
         graph[key], records[key] = deps, item
         paths.add(rel)

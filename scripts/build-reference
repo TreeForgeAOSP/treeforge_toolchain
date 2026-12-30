@@ -212,7 +212,7 @@ try:
         run = Path(temp)
         payload = run / "payload"
         payload.mkdir(mode=0o700)
-        closure = kind == "runtime" and name == "fastbootd"
+        closure = kind == "runtime" and name in ("fastbootd", "adbd.recovery")
         if kind == "host":
             flags = ["--host", "--export-host", payload]
             exe = payload / "host/linux-x86/bin" / name

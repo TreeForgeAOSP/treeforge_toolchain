@@ -46,9 +46,13 @@ def check_binary(path, kind, name):
 
 def recovery_closure(payload, name):
     from ss_runtime_check import TARGETS, verify as verify_closure
-    if name not in TARGETS:
+    if name == "adbd.recovery":
+        # Stock native reference, not a staged TreeForge development variant.
+        selection = "native"
+    elif name in TARGETS:
+        selection = "native" if TARGETS[name] == "native" else "staged"
+    else:
         return None
-    selection = "native" if TARGETS[name] == "native" else "staged"
     row = verify_closure(payload / "runtime", name, selection)
     need(digest(payload / name) == digest(payload / "runtime/bin" / name),
          "runtime executable mismatch: " + name)

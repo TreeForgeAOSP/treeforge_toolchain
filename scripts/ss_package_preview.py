@@ -68,7 +68,10 @@ def collect(root, ss, dest, kind, name, line, pins):
         project = record["source"]
         owners = {("host", "adb"): "packages/modules/adb", ("host", "lpmake"): "system/extras",
                   ("host", "fec"): "system/extras", ("host", "fastboot"): "system/core",
-                  ("runtime", "fastbootd"): "system/core"}
+                  ("runtime", "fastbootd"): "system/core",
+                  ("runtime", "adbd.recovery"): "packages/modules/adb",
+                  ("host", "debugfs"): "external/e2fsprogs",
+                  ("host", "resize2fs"): "external/e2fsprogs"}
         need(owners.get((kind, name)) == project, "incorrect stock source owner: " + name)
         pin = pins[project]
         need(pin["revision"] == record["revision"], "reference revision mismatch")
@@ -91,7 +94,7 @@ def collect(root, ss, dest, kind, name, line, pins):
         need(inspect(exe, 62 if kind == "host" else 183) == record["files"][str(entry)], "ELF mismatch")
         deps = dependencies(exe)
     if kind == "runtime":
-        if name in TARGETS:
+        if name in TARGETS or (line == "reference" and name == "adbd.recovery"):
             row = recovery_closure(copy, name)
             need(row == record.get("recovery_closure"), "copied closure mismatch: " + name)
             deps["recovery_closure"] = row
@@ -128,6 +131,11 @@ def preview(root, *, assemble=None):
             for kind, module in (("host", "fastboot"), ("host", "fec"), ("runtime", "fastbootd")):
                 current = root / "out/ss-reference" / kind / module / "current"
                 if assemble is not None or current.is_symlink() or current.exists():
+                    targets.append(("reference", kind, module))
+            # Never substitute modified development tools for pristine references.
+            for kind, module in (("runtime", "adbd.recovery"), ("host", "debugfs"), ("host", "resize2fs")):
+                current = root / "out/ss-reference" / kind / module / "current"
+                if current.is_symlink() or current.exists():
                     targets.append(("reference", kind, module))
             for line, kind, name in targets:
                 key = "/".join((line, kind, name))
