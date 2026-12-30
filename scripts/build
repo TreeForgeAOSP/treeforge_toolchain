@@ -25,6 +25,7 @@ fail() {
 usage() {
     cat <<'EOF'
 Usage:
+  ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (catalog only, no source patches)
   ./scripts/build host
   ./scripts/build runtime
   ./scripts/build host <module>
@@ -156,6 +157,11 @@ update(bp, old_bp, new_bp)
 update(staged, old_src, new_src)
 __TREEFORGE_STAGE_RECOVERY_ADB__
 }
+
+if [[ "${1:-}" == --ss-test ]]; then
+    shift
+    exec python3 -B "$SCRIPT_DIR/ss_probe.py" "$ROOT" "$@"
+fi
 
 MODE="${1:-}"
 TARGET_MODULE="${2:-}"
