@@ -2546,6 +2546,116 @@ def ss_candidates(work, ss, rows):
                     need(h.hexdigest() == sha256_file(path), "archive digest mismatch: " + entry.name)
         need(not expected, "incomplete archive")
 
+    # Check the complete selected runtime set, not just the libraries listed in
+    # the older consumer contract. Never choose a winning producer by order.
+    runtime_inputs, owners = {}, {}
+    for provider in PROVIDERS:
+        if provider.kind != "runtime":
+            continue
+        origin = "reference" if provider.source_line == "aosp" else "development"
+        key = (origin, "runtime", provider.module)
+        row = inputs.get(key)
+        if not row or "recovery_closure" not in row:
+            continue
+        manifest = work.joinpath(*key) / "payload/runtime/manifest.json"
+        need(sha256_file(manifest) == row["recovery_closure"]["manifest_sha256"],
+             "runtime manifest drift: " + provider.provider_id)
+        doc = json.loads(manifest.read_bytes())
+        runtime_inputs[provider.provider_id] = doc
+        for item in doc["Artifacts"]:
+            if not item["SONAME"]:
+                continue
+            path = "/system/" + item["Path"]
+            owners.setdefault(path, {}).setdefault(item["SHA256"], []).append(provider.provider_id)
+    conflicts = {path: groups for path, groups in owners.items() if len(groups) > 1}
+    for path, groups in sorted(conflicts.items()):
+        print("SS_SHARED_PATH_CONFLICT=" + path, json.dumps(groups, sort_keys=True))
+    print("SS_SHARED_PATHS=" + str(len(owners)) + " CONFLICTS=" + str(len(conflicts)))
+    lock_path = ROOT / "manifests" / ANDROID_RELEASE / "revisions.json"
+    pins = {x["path"]: x for x in json.loads(lock_path.read_bytes())["projects"]}
+
+    def runtime_evidence(p, package, contract, actual, review):
+        name = p.provider_id
+        doc = runtime_inputs.get(name)
+        report = dict(schema="treeforge.ss.runtime-evidence.v1", provider=name,
+                      release_eligible=False, compliance_approved=False,
+                      revision_manifest_sha256=sha256_file(lock_path))
+        if doc:
+            # Bind each runtime root to its *installed* path, including stem renames.
+            roots = []
+            for item in doc["Artifacts"]:
+                rel = item["Path"] if item["SONAME"] else "bin/" + p.binary_name
+                path = "rootfs/system/" + rel
+                need(actual.get(path) == item["SHA256"], "runtime root drift: " + path)
+                roots.append(dict(path=path, sha256=item["SHA256"], module=item["Module"],
+                                  image=item["Image"], producer=item["Producer"],
+                                  soname=item["SONAME"], needed=item["Needed"] or []))
+            report.update(runtime_roots=roots, selection=doc["Selection"],
+                          interpreter_profile=doc["InterpreterProfile"])
+            collisions = {k: v for k, v in conflicts.items() if any(name in providers for providers in v.values())}
+            report["incompatible_shared_paths"] = collisions
+            if collisions:
+                review["blockers"].append("shared_root_byte_conflict")
+            previous = contract.get("runtime_dependencies", {})
+            if previous:
+                peer = previous["provider"].split("/")[0]
+                matches = {}
+                for old_path in previous["reused_identical_android_paths"]:
+                    path = "/system/bin/linker64" if old_path == "/system/lib64/ld-android.so" else old_path
+                    matches[old_path] = any(name in group and peer in group
+                                            for group in owners.get(path, {}).values())
+                report["legacy_sharing"] = dict(provider=peer, identical=matches)
+                print("SS_LEGACY_SHARED=" + name + " IDENTICAL=" + str(sum(matches.values()))
+                      + "/" + str(len(matches)))
+        else:
+            need(name == "snapuserd_ramdisk", "missing SS runtime inventory: " + name)
+            report["runtime_roots"] = [dict(path=k, sha256=v, module=p.module) for k,v in actual.items()]
+
+        # These files are retained source evidence, not a new determination of
+        # the complete static link graph or a fresh checkshare result.
+        sources = {"system-core": "system/core", "libchrome": "external/libchrome",
+                   "libevent": "external/libevent"}
+        licenses = {}
+        for leaf in contract.get("license_files", []):
+            prefix = next((x for x in sources if leaf.startswith(x + "-")), None)
+            need(prefix and Path(leaf).name == leaf, "unknown retained license: " + leaf)
+            rel = sources[prefix] + "/" + leaf[len(prefix)+1:]
+            src = ss / "sources/aosp" / rel
+            retained = package / "legal/retained" / leaf
+            need(src.resolve(strict=True) == src and retained.resolve(strict=True) == retained
+                 and sha256_file(retained) == sha256_file(src), "retained license drift: " + leaf)
+            licenses[leaf] = dict(source=rel, sha256=sha256_file(src))
+        report["retained_licenses"] = licenses
+        if licenses:
+            print("SS_RETAINED_LICENSES=" + name + " MATCH=" + str(len(licenses)))
+        if contract.get("compliance"):
+            baseline = metadata_root(p) / "SOURCE/SOURCE-SHARE.json"
+            historical = json.loads(baseline.read_bytes())
+            projects = historical["projects"]
+            need(projects and len(projects) == contract["compliance"]["listshare"]["project_count"],
+                 "baseline source-share inventory mismatch: " + name)
+            compared = {}
+            for project in projects:
+                rel = project.get("project_path") or project["source_path"]
+                need(rel not in compared, "duplicate baseline project: " + rel)
+                pin = pins.get(rel, {})
+                expected = project.get("project_name") or project["project"]
+                compared[rel] = dict(project=expected, revision=project["revision"],
+                    pin_matches=pin.get("name") == expected and pin.get("revision") == project["revision"])
+            notice = package / "legal/retained/NOTICE.txt"
+            notice_matches = notice.is_file() and sha256_file(notice) == contract["compliance"]["notice"]["sha256"]
+            report["historical_only"] = dict(source_share_sha256=sha256_file(baseline), projects=compared,
+                                              retained_notice_matches=notice_matches)
+            report["fresh_policy_status"] = "MISSING_SS_LINK_LICENSE_GRAPH"
+            print("SS_POLICY_INPUTS=" + name + " ROOTS=" + str(len(report["runtime_roots"]))
+                  + " BASELINE_PINS=" + str(sum(x["pin_matches"] for x in compared.values()))
+                  + "/" + str(len(compared)) + " HISTORICAL_NOTICE=" + str(notice_matches)
+                  + " FRESH_POLICY=NOT_RUN")
+        out = package / "ss/runtime-evidence.json"
+        json_write(out, report)
+        put(out, work / "runtime-evidence" / (name + ".json"))
+        review["runtime_evidence_sha256"] = sha256_file(out)
+
     def consumer_review(p, contract, actual, info, package):
         # Derive pins from assembled files. Old compliance claims, GitHub tags and
         # provider-source hashes are not evidence about the new SS build.
@@ -2682,6 +2792,8 @@ def ss_candidates(work, ss, rows):
                 if "rootfs/system/lib64/ld-android.so" in delta["missing"]:
                     review["blockers"].append("review_legacy_loader_path")
                 print("SS_LOADER_VERIFIED=" + name + " SONAME=ld-android.so")
+            if kind == "runtime":
+                runtime_evidence(p, package, contract, actual, review)
             json_write(package / "ss/consumer-review.json", review)
             json_write(package / "ss/contract-delta.json", dict(delta, source_sha256=sha256_file(source)))
             common = dict(provider=name, backend="ss", git_commit=commit, release_eligible=False,
@@ -2723,10 +2835,16 @@ def ss_candidates(work, ss, rows):
         need(report["archive_sha256"] == record["sha256"] and report["provider"] == name
              and report["source_commit"] == commit and report["release_eligible"] is False,
              "unbound consumer review: " + name)
+        if "runtime_evidence_sha256" in report:
+            evidence_path = work / "runtime-evidence" / (name + ".json")
+            need(sha256_file(evidence_path) == report["runtime_evidence_sha256"],
+                 "runtime evidence drift: " + name)
         reports[name] = dict(blockers=report["blockers"], evidence=report["tracked_evidence"],
+                             runtime_evidence_sha256=report.get("runtime_evidence_sha256"),
                              loader=report.get("loader"), archive_sha256=record["sha256"])
     json_write(work / "compliance-review.json", dict(schema="treeforge.ss.compliance-review.v1",
-               providers=reports, release_eligible=False, source_commit=commit))
+               providers=reports, release_eligible=False, source_commit=commit,
+               shared_root_conflicts=conflicts, shared_root_approved=False))
     print("SS_COMPLIANCE_REVIEW=" + str(len(reports)) + " RELEASE_ELIGIBLE=NO")
     shutil.rmtree(stage)
 
