@@ -193,6 +193,25 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch,
                     print("REFERENCE_REVIEWED_OVERLAY=filesystem_recipe FILE=" + rel)
                     seen.add(rel)
                     continue
+            # Windows project files can be checked out with CRLF instead of LF.
+            # Accept only an exact, whole-file EOL conversion in either direction.
+            if (project in ("external/lz4", "external/zstd")
+                    and re.fullmatch(r"build/VS[0-9]{4}/.+\.(?:bat|sln|vcproj|vcxproj|vcxproj\.filters)", rel)
+                    and mode == expected[rel][0] and mode in (b"100644", b"100755")
+                    and blob != expected[rel][1]):
+                pinned = read_blob("cat-file", "blob", expected[rel][1].decode("ascii"))
+                def crlf_pair(lf, crlf):
+                    return (b"\n" in lf and b"\r" not in lf and b"\0" not in lf
+                            and lf.replace(b"\n", b"\r\n") == crlf)
+                if crlf_pair(pinned, data) or crlf_pair(data, pinned):
+                    stages[project + "/" + rel] = {
+                        "upstream_blob": expected[rel][1].decode("ascii"),
+                        "actual_sha256": hashlib.sha256(data).hexdigest(),
+                        "checkout_eol": "CRLF" if b"\r" in data else "LF",
+                    }
+                    print("REFERENCE_EOL_ONLY=" + project + "/" + rel)
+                    seen.add(rel)
+                    continue
             if (mode, blob) != expected[rel]:
                 reason = "MODE" if mode != expected[rel][0] else "CONTENT"
                 raise SystemExit("REFERENCE_" + reason + "_DIFFERS: " + project + "/" + rel)
