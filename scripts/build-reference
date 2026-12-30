@@ -36,6 +36,7 @@ usage() {
     cat <<'USAGE'
 Usage:
   ./scripts/build-reference [--ss|--aosp] [--fetch-reference] host|runtime <module>
+  ./scripts/build-reference --ss [--fetch-reference] --candidate-set
 
 SS verifies the owning project's files against the pinned Git tree.
 --fetch-reference permits a shallow fetch of that project only if absent.
@@ -75,6 +76,20 @@ fi
 if [[ "$BACKEND" == ss ]]; then
     SS_ROOT="${TREEFORGE_SS_ROOT:-$WORKSPACE/soong_silencer_v2}"
     AOSP="$SS_ROOT/sources/aosp"
+fi
+if [[ "$BACKEND" == ss && "$#" == 1 && "$1" == --candidate-set ]]; then
+    opts=(--ss)
+    if [[ "$FETCH_REFERENCE" == yes ]]; then opts+=(--fetch-reference); fi
+    failed=0
+    for name in adb lpmake fastboot fec fastbootd; do
+        kind=host
+        if [[ "$name" == fastbootd ]]; then kind=runtime; fi
+        if ! bash "$SCRIPT_DIR/build-reference" "${opts[@]}" "$kind" "$name"; then
+            printf 'SS_REFERENCE_FAILED=%s\n' "$name" >&2
+            failed=1
+        fi
+    done
+    exit "$failed"
 fi
 MODE="${1:-}"
 MODULE="${2:-}"
@@ -175,7 +190,8 @@ root, ss = (Path(v).resolve(strict=True) for v in sys.argv[1:3])
 kind, name, project, revision, upstream, reference, fetch = sys.argv[3:]
 sys.path.insert(0, str(root / "scripts"))
 from ss_probe import inspect, snapshot
-from ss_development import PROFILE, PYTHON, need
+from ss_development import PROFILE, PYTHON, need, recovery_closure
+import shutil
 sources = ss / "sources"
 from ss_source_guard import verify_project
 
@@ -196,15 +212,21 @@ try:
         run = Path(temp)
         payload = run / "payload"
         payload.mkdir(mode=0o700)
+        closure = kind == "runtime" and name == "fastbootd"
         if kind == "host":
             flags = ["--host", "--export-host", payload]
             exe = payload / "host/linux-x86/bin" / name
         else:
             flags = ["--standalone", "--arch", "arm64", "--api", "35",
-                     "--native-product", PROFILE, "--export-bin", payload]
+                     "--native-product", PROFILE, "--export-runtime" if closure else "--export-bin", payload]
             exe = payload / name
         subprocess.run(["sh", "ss.sh", "build", *flags, name], cwd=ss, check=True)
         need(checked_tree() == (tree, file_count, stages), "reference tree changed during build")
+        if closure:
+            src = payload / "runtime/bin" / name
+            need(set(payload.iterdir()) == {payload / "runtime"} and src.resolve(strict=True) == src
+                 and src.is_file() and os.access(src, os.X_OK), "invalid reference runtime layout")
+            shutil.copy2(src, exe)
         files = {str(k): v for k,v in snapshot(payload).items()}
         entry = str(exe.relative_to(payload))
         if kind == "runtime" and entry in files:
@@ -221,6 +243,8 @@ try:
                       executable=entry, files=files, run=key,
                       launcher_sha256=hashlib.sha256((ss/"ss.sh").read_bytes()).hexdigest(),
                       release_eligible=False)
+        if closure:
+            record["recovery_closure"] = recovery_closure(payload, name)
         (run / "provider.json").write_text(json.dumps(record, sort_keys=True, indent=2)+"\n")
         run.rename(runs / key)
     alias = home / (".current-" + key)

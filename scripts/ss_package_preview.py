@@ -66,6 +66,10 @@ def collect(root, ss, dest, kind, name, line, pins):
              and record["release_eligible"] is False and record["run"] == run.name
              and record["executable"] == str(entry), "reference identity mismatch")
         project = record["source"]
+        owners = {("host", "adb"): "packages/modules/adb", ("host", "lpmake"): "system/extras",
+                  ("host", "fec"): "system/extras", ("host", "fastboot"): "system/core",
+                  ("runtime", "fastbootd"): "system/core"}
+        need(owners.get((kind, name)) == project, "incorrect stock source owner: " + name)
         pin = pins[project]
         need(pin["revision"] == record["revision"], "reference revision mismatch")
         actual = verify_project(root, ss / "sources", project, pin["revision"], pin["name"],
@@ -121,6 +125,10 @@ def preview(root, *, assemble=None):
             targets = [("development", k, n) for k, names in inventory(root).items()
                        for n in sorted(names - BUILD_ONLY - {DIAG})]
             targets += [("reference", "host", n) for n in ("adb", "lpmake")]
+            for kind, module in (("host", "fastboot"), ("host", "fec"), ("runtime", "fastbootd")):
+                current = root / "out/ss-reference" / kind / module / "current"
+                if assemble is not None or current.is_symlink() or current.exists():
+                    targets.append(("reference", kind, module))
             for line, kind, name in targets:
                 key = "/".join((line, kind, name))
                 link = root / "out" / ("ss-" + line) / kind / name / "current"
@@ -143,7 +151,7 @@ def preview(root, *, assemble=None):
                 home = root / "out" / ("ss-" + row["line"]) / row["kind"] / row["module"]
                 need((home / "current").resolve(strict=True) == home / "runs" / row["run"],
                      "provider selection changed; rerun preview")
-            checked = {r["module"] for r in rows if "recovery_closure" in r}
+            checked = {r["module"] for r in rows if "recovery_closure" in r and r["line"] == "development"}
             need(checked == set(TARGETS), "incomplete Recovery runtime set")
             print(f"SS_PREVIEW_RECOVERY_CLOSURES=PASS COUNT={len(checked)}")
             index = dict(schema="treeforge.ss.package-inputs.v2", backend="ss", inputs=rows,

@@ -2546,6 +2546,47 @@ def ss_candidates(work, ss, rows):
                     need(h.hexdigest() == sha256_file(path), "archive digest mismatch: " + entry.name)
         need(not expected, "incomplete archive")
 
+    def consumer_review(p, contract, actual, info, package):
+        # Derive pins from assembled files. Old compliance claims, GitHub tags and
+        # provider-source hashes are not evidence about the new SS build.
+        name = p.provider_id
+        paths = {e["path"]: e for e in contract.get("executables", [])}
+        if p.kind == "runtime":
+            required = {"rootfs/system/bin/" + p.binary_name}
+        elif p.kind == "host-image-tools":
+            required = {"bin/" + n for n in images}
+            need("lib64/libc++.so" in actual, "PP and Bootstrap require libc++.so")
+        else:
+            required = {"bin/" + ("inspect_cow" if name == "inspect_cow" else p.module)}
+        required.update(paths)
+        if contract.get("canonical_payload"):
+            required.add(contract["canonical_payload"])
+        for rel in sorted(required):
+            need(rel in actual and os.access(package / "payload" / rel, os.X_OK),
+                 "missing consumer executable: " + rel)
+        entries = [dict(path=rel, sha256=actual[rel],
+                        capabilities=paths.get(rel, {}).get("capabilities", []))
+                   for rel in sorted(required)]
+        runtime = [r for r in info if r["path"] not in required]
+        blockers = ["unpublished_archive", "consumer_pins_pending", "source_and_license_review"]
+        if contract.get("compliance"):
+            blockers.append("regenerate_compliance_evidence")
+        if contract.get("runtime_dependencies"):
+            blockers.append("review_previous_shared_provider")
+        return dict(schema="treeforge.ss.consumer-review.v1", provider=name,
+                    release=ANDROID_RELEASE + "-" + p.platform, backend="ss",
+                    executables=entries, runtime_files=runtime, blockers=blockers,
+                    release_eligible=False, installation_authorized=False)
+
+    exclusions = {
+        "aosp-adbd": "APEX_REQUIRED_NOT_A_PIE",
+        "aosp-adbd-recovery": "STOCK_RECOVERY_ADBD_NOT_QUALIFIED",
+        "debugfs": "PRISTINE_E2FSPROGS_REFERENCE_REQUIRED",
+        "resize2fs": "PRISTINE_E2FSPROGS_REFERENCE_REQUIRED",
+        "treeforge-busybox": "SEPARATE_MUSL_BUILD",
+        "kexec-tools": "SEPARATE_STATIC_BUILD",
+        "ext4-tools": "GOOGLE_PREBUILT_CONTRACT",
+    }
     records, excluded, failed = [], [], []
     for p in PROVIDERS:
         name = p.provider_id
@@ -2554,8 +2595,9 @@ def ss_candidates(work, ss, rows):
         keys = [(line, kind, n) for n in (images if p.kind == "host-image-tools" else (p.module,))]
         if p.kind not in ("host-single", "host-image-tools", "host-python-source", "runtime") or not all(
                 k in inputs for k in keys):
+            need(name in exclusions, "unclassified or missing SS provider: " + name)
             excluded.append(name)
-            print("SS_EXCLUDED=" + name + " REQUIRED_SOURCE=" + line)
+            print("SS_EXCLUDED=" + name + " REASON=" + exclusions[name])
             continue
         package = stage / asset_stem(p)
         payload = package / "payload"
@@ -2610,6 +2652,8 @@ def ss_candidates(work, ss, rows):
                 old[contract["canonical_payload"]] = contract["canonical_payload_sha256"]
             delta = dict(missing=sorted(old.keys() - actual.keys()), added=sorted(actual.keys() - old.keys()),
                          changed=sorted(k for k in old.keys() & actual.keys() if old[k] != actual[k]))
+            review = consumer_review(p, contract, actual, info, package)
+            json_write(package / "ss/consumer-review.json", review)
             json_write(package / "ss/contract-delta.json", dict(delta, source_sha256=sha256_file(source)))
             common = dict(provider=name, backend="ss", git_commit=commit, release_eligible=False,
                           publish_state="CANDIDATE_ONLY", installation_authorized=False)
@@ -2624,7 +2668,12 @@ def ss_candidates(work, ss, rows):
             archive, sha = make_archive(package, p, epoch, assets=assets, stage=stage)
             readback(package, archive)
             need(sha256_file(archive) == sha, "archive changed")
-            records.append(dict(common, archive=archive.name, sha256=sha, delta=delta))
+            # External pin plan: the archive cannot contain its own digest.
+            review.update(archive=archive.name, archive_sha256=sha, source_commit=commit,
+                          old_manifest_sha256=sha256_file(source), delta=delta)
+            json_write(work / "consumer-review" / (name + ".json"), review)
+            records.append(dict(common, archive=archive.name, sha256=sha, delta=delta,
+                                review_sha256=sha256_file(work / "consumer-review" / (name + ".json"))))
             print("SS_ARCHIVE_VERIFIED=" + name, "CONTRACT_DIFFS=", {k: len(v) for k,v in delta.items()})
         except (ValueError, RuntimeError, TypeError, KeyError, OSError, SystemExit,
                 subprocess.CalledProcessError, tarfile.TarError) as exc:
@@ -2634,7 +2683,8 @@ def ss_candidates(work, ss, rows):
     need(records and not failed, "candidate verification incomplete; no promotion")
     need(commit == git_output("rev-parse", "HEAD"), "checkout changed during packaging")
     json_write(work / "candidate-index.json", dict(schema="treeforge.ss.candidates.v1", providers=records,
-               excluded=excluded, release_eligible=False, git_commit=commit))
+               excluded=excluded, exclusion_reasons={n: exclusions[n] for n in excluded},
+               release_eligible=False, git_commit=commit))
     shutil.rmtree(stage)
 
 
