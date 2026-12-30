@@ -12,6 +12,8 @@ import uuid
 from ss_development import binary, verify, digest, need, COW, PYTHON
 from ss_probe import ADB, VABC, BUILD_ONLY, DIAG, inspect, inventory, snapshot, stage, stage_host_adb
 from ss_source_guard import verify_project
+from ss_development import recovery_closure
+from ss_runtime_check import TARGETS
 
 
 def files(folder):
@@ -84,6 +86,14 @@ def collect(root, ss, dest, kind, name, line, pins):
     else:
         need(inspect(exe, 62 if kind == "host" else 183) == record["files"][str(entry)], "ELF mismatch")
         deps = dependencies(exe)
+    if kind == "runtime":
+        if name in TARGETS:
+            row = recovery_closure(copy, name)
+            need(row == record.get("recovery_closure"), "copied closure mismatch: " + name)
+            deps["recovery_closure"] = row
+        else:
+            need(name == "snapuserd_ramdisk" and not deps["needed"] and not deps["interpreter"],
+                 "unqualified runtime: " + name)
     if line == "reference" and name == "adb":
         need(b"treeforge_host_identity" not in exe.read_bytes(), "stock ADB contains TreeForge identity")
     need(link.resolve(strict=True) == run and meta.read_bytes() == raw and files(payload) == record["files"],
@@ -133,8 +143,12 @@ def preview(root):
                 home = root / "out" / ("ss-" + row["line"]) / row["kind"] / row["module"]
                 need((home / "current").resolve(strict=True) == home / "runs" / row["run"],
                      "provider selection changed; rerun preview")
-            index = dict(schema="treeforge.ss.package-inputs.v1", backend="ss", inputs=rows,
-                         release_eligible=False, runtime_closure_verified=False, installation_authorized=False)
+            checked = {r["module"] for r in rows if "recovery_closure" in r}
+            need(checked == set(TARGETS), "incomplete Recovery runtime set")
+            print(f"SS_PREVIEW_RECOVERY_CLOSURES=PASS COUNT={len(checked)}")
+            index = dict(schema="treeforge.ss.package-inputs.v2", backend="ss", inputs=rows,
+                         release_eligible=False, recovery_closures=sorted(checked),
+                         runtime_closure_verified=True, installation_authorized=False)
             (work / "index.json").write_text(json.dumps(index, sort_keys=True, indent=2) + "\n")
             result = base / uuid.uuid4().hex
             work.rename(result)

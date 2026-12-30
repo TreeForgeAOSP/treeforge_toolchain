@@ -44,6 +44,17 @@ def check_binary(path, kind, name):
     return sha
 
 
+def recovery_closure(payload, name):
+    from ss_runtime_check import TARGETS, verify as verify_closure
+    if name not in TARGETS:
+        return None
+    selection = "native" if TARGETS[name] == "native" else "staged"
+    row = verify_closure(payload / "runtime", name, selection)
+    need(digest(payload / name) == digest(payload / "runtime/bin" / name),
+         "runtime executable mismatch: " + name)
+    return row
+
+
 def verify(run, kind, name):
     need(run.is_dir() and not run.is_symlink(), "invalid run")
     meta = run / "provider.json"
@@ -67,6 +78,9 @@ def verify(run, kind, name):
          and record["release_eligible"] is False and record["files"] == files
          and record["executable"] == str(entry)
          and record["sha256"] == check_binary(payload / entry, kind, name), "SS provider drift: " + name)
+    if kind == "runtime":
+        need(record.get("recovery_closure") == recovery_closure(payload, name),
+             "runtime closure changed: " + name)
     return payload / entry
 
 
@@ -74,8 +88,11 @@ def compile_one(root, ss, kind, name, run):
     payload = run / "payload"
     payload.mkdir(mode=0o700)
     sources = ss / "sources"
+    from ss_runtime_check import TARGETS
+    closure = kind == "runtime" and name in TARGETS
     flags = ["--host", "--export-host", str(payload)] if kind == "host" else [
-        "--standalone", "--arch", "arm64", "--api", "35", "--export-bin", str(payload)]
+        "--standalone", "--arch", "arm64", "--api", "35",
+        "--export-runtime" if closure else "--export-bin", str(payload)]
     with tempfile.TemporaryDirectory(prefix="tf_ss_provider_", dir=sources) as tmp:
         work = Path(tmp)
         if kind == "host" and name == "adb":
@@ -90,6 +107,8 @@ def compile_one(root, ss, kind, name, run):
                 flags += ["--native-product", PROFILE]
             else:
                 need(name in ADB | VABC, "unknown staged runtime")
+                if closure:
+                    flags += ["--runtime-product", PROFILE]
                 stage(root, sources, work, "adb" if name in ADB else "vabc", {name})
         before = snapshot(work)
         target = HOST_ADB if kind == "host" and name == "adb" else name
@@ -102,11 +121,20 @@ def compile_one(root, ss, kind, name, run):
             variant.rename(dest)
         need(before == snapshot(work), "staged SS inputs changed")
     entry = binary(kind, name)
+    if closure:
+        # Preserve the flat development entry point for existing consumers.
+        src = payload / "runtime/bin" / name
+        need(set(payload.iterdir()) == {payload / "runtime"} and src.resolve(strict=True) == src
+             and src.is_file() and os.access(src, os.X_OK), "unexpected runtime layout")
+        shutil.copy2(src, payload / entry)
     if kind == "runtime" and (payload / entry).is_file() and not (payload / entry).is_symlink():
         (payload / entry).chmod(0o755)
     sha = check_binary(payload / entry, kind, name)
     if kind == "runtime":
-        need(set(payload.iterdir()) == {payload / entry}, "unexpected runtime export")
+        expected = {payload / entry}
+        if closure:
+            expected.add(payload / "runtime")
+        need(set(payload.iterdir()) == expected, "unexpected runtime export")
     record = dict(schema="treeforge.ss.development.v1", backend="ss", kind=kind, module=name,
                   run=run.name, executable=str(entry), sha256=sha, release_eligible=False,
                   files={str(k): v for k, v in snapshot(payload).items()},
@@ -114,6 +142,9 @@ def compile_one(root, ss, kind, name, run):
                   source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
                   launcher_sha256=digest(ss / "ss.sh"))
     record["ss_target"] = target
+    if closure:
+        record["recovery_closure"] = recovery_closure(payload, name)
+        print("SS_RETAIN_CLOSURE=" + name + " LIBRARIES=" + str(record["recovery_closure"]["libraries"]))
     if name == COW:
         record["host_source_sha256"] = record["staged_inputs"]["libsnapshot_cow/inspect_cow.cpp"]
     (run / "provider.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
