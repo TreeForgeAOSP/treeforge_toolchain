@@ -103,7 +103,7 @@ def collect(root, ss, dest, kind, name, line, pins):
                 sha256=digest(exe), manifest_sha256=digest(target / "provider.json"), **deps)
 
 
-def preview(root):
+def preview(root, *, assemble=None):
     need(os.environ.get("TREEFORGE_PACKAGE_BACKEND", "ss") == "ss"
          and not os.environ.get("TREEFORGE_PACKAGE_PROVIDER"), "conflicting package selection")
     ss = Path(os.environ.get("TREEFORGE_SS_ROOT") or root.parent / "soong_silencer_v2").resolve(strict=True)
@@ -150,6 +150,12 @@ def preview(root):
                          release_eligible=False, recovery_closures=sorted(checked),
                          runtime_closure_verified=True, installation_authorized=False)
             (work / "index.json").write_text(json.dumps(index, sort_keys=True, indent=2) + "\n")
+            if assemble is not None:
+                assemble(work, ss, rows)
+                for row in rows:
+                    home = root / "out" / ("ss-" + row["line"]) / row["kind"] / row["module"]
+                    need((home / "current").resolve(strict=True) == home / "runs" / row["run"],
+                         "provider changed during archive assembly")
             result = base / uuid.uuid4().hex
             work.rename(result)
             print(f"SS_PACKAGE_INPUTS=PASS COUNT={len(rows)} OUTPUT={result} RELEASE_ELIGIBLE=NO")
