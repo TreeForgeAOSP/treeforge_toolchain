@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import uuid
 
+from ss_probe import ADB_FILES, HOST_ADB, check_host_adb, stage_host_adb
 from ss_probe import ADB, VABC, NATIVE, BUILD_ONLY, DIAG, check_static_cow, inspect, inventory, snapshot, stage
 
 PROFILE = "aosp_tangorpro-bp1a-userdebug"
@@ -36,6 +37,8 @@ def check_binary(path, kind, name):
         need(path.read_bytes().startswith(b"#!/usr/bin/python3"), "invalid host Python launcher")
         return digest(path)
     sha = inspect(path, 62 if kind == "host" else 183)
+    if name == "adb":
+        check_host_adb(path)
     if name == COW:
         check_static_cow(path)
     return sha
@@ -50,6 +53,11 @@ def verify(run, kind, name):
     need(payload.is_dir() and not payload.is_symlink(), "invalid payload")
     files = {str(k): v for k, v in snapshot(payload).items()}
     entry = binary(kind, name)
+    if name == "adb":
+        pins = record["staged_inputs"]
+        need(kind == "host" and record["ss_target"] == HOST_ADB
+             and set(pins) == {*ADB_FILES, "variant.json"}
+             and all(len(value) == 64 for value in pins.values()), "invalid ADB overlay binding")
     if name == COW:
         source = record["staged_inputs"].get("libsnapshot_cow/inspect_cow.cpp")
         need(kind == "host" and isinstance(source, str) and len(source) == 64
@@ -70,7 +78,9 @@ def compile_one(root, ss, kind, name, run):
         "--standalone", "--arch", "arm64", "--api", "35", "--export-bin", str(payload)]
     with tempfile.TemporaryDirectory(prefix="tf_ss_provider_", dir=sources) as tmp:
         work = Path(tmp)
-        if kind == "host" and name == COW:
+        if kind == "host" and name == "adb":
+            flags += ["--host-source", str(stage_host_adb(root, sources, work))]
+        elif kind == "host" and name == COW:
             stage(root, sources, work, "vabc", {name})
             cpp = work / "libsnapshot_cow/inspect_cow.cpp"
             need(cpp.is_file() and not cpp.is_symlink(), "missing staged inspector")
@@ -82,7 +92,14 @@ def compile_one(root, ss, kind, name, run):
                 need(name in ADB | VABC, "unknown staged runtime")
                 stage(root, sources, work, "adb" if name in ADB else "vabc", {name})
         before = snapshot(work)
-        subprocess.run(["sh", "ss.sh", "build", *flags, name], cwd=ss, check=True)
+        target = HOST_ADB if kind == "host" and name == "adb" else name
+        subprocess.run(["sh", "ss.sh", "build", *flags, target], cwd=ss, check=True)
+        if target == HOST_ADB:
+            variant = payload / binary(kind, target)
+            dest = payload / binary(kind, name)
+            need(not dest.exists() and not dest.is_symlink(), "unexpected stock ADB export")
+            check_binary(variant, kind, name)
+            variant.rename(dest)
         need(before == snapshot(work), "staged SS inputs changed")
     entry = binary(kind, name)
     if kind == "runtime" and (payload / entry).is_file() and not (payload / entry).is_symlink():
@@ -96,6 +113,7 @@ def compile_one(root, ss, kind, name, run):
                   staged_inputs={str(k): v for k, v in before.items()},
                   source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
                   launcher_sha256=digest(ss / "ss.sh"))
+    record["ss_target"] = target
     if name == COW:
         record["host_source_sha256"] = record["staged_inputs"]["libsnapshot_cow/inspect_cow.cpp"]
     (run / "provider.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
@@ -136,8 +154,14 @@ def main():
     root = a.root.resolve(strict=True)
     modules = list(dict.fromkeys(a.modules))
     need(set(modules) <= inventory(root)[a.kind], "unknown SS tool")
-    need(not set(modules) & (BUILD_ONLY | {DIAG, "adb"}),
-         "aggregate, diagnostic, or host adb target is probe-only; refusing stock substitution")
+    probes = [n for n in modules if n in BUILD_ONLY or n == DIAG]
+    if probes:
+        need(not a.verify, "build-only and diagnostic targets have no retained provider")
+        subprocess.run([os.sys.executable, "-B", str(Path(__file__).with_name("ss_probe.py")),
+                        str(root), a.kind, *probes], check=True)
+        modules = [n for n in modules if n not in probes]
+        if not modules:
+            return
     base = root / "out/ss-development" / a.kind
     if a.verify:
         for name in modules:

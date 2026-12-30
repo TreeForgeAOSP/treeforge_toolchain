@@ -38,6 +38,42 @@ def current(base, name):
     return run
 
 
+def compare(root, ss, tmp, kind, module, retained):
+    reproducible = True
+    old = retained
+    for i in range(2):
+        new = tmp / ("fresh-" + str(i))
+        new.mkdir()
+        compile_one(root, ss, kind, module, new)
+        left, right = [verify(run, kind, module) for run in (old, new)]
+        a, b = [json.loads((run / "provider.json").read_bytes()) for run in (old, new)]
+        print("SS_COMPARE=" + ("retained-vs-fresh" if not i else "fresh-vs-repeat"),
+              "MODULE=" + module, "LEFT=" + digest(left), "RIGHT=" + digest(right),
+              "SAME_LAUNCHER=" + str(a["launcher_sha256"] == b["launcher_sha256"]),
+              "SAME_TOOLCHAIN_COMMIT=" + str(a["source_commit"] == b["source_commit"]),
+              "INPUTS=" + changed(a["staged_inputs"], b["staged_inputs"]),
+              "FILES=" + changed(a["files"], b["files"]),
+              "SECTIONS=" + changed(sections(left), sections(right)))
+        if i and (a["files"] != b["files"] or a["staged_inputs"] != b["staged_inputs"]):
+            reproducible = False
+        old = new
+    print("SS_REPEAT=" + ("MATCH" if reproducible else "DIFFERS") + " MODULE=" + module)
+    return reproducible
+
+
+def check_vabc(root, ss, tmp):
+    name = "treeforge-vabc-coordinator"
+    home = root / "out/ss-development/runtime" / name
+    retained = (home / "current").resolve(strict=True)
+    need(retained.parent == home / "runs", "unexpected VABC provider path")
+    verify(retained, "runtime", name)
+    matched = compare(root, ss, tmp, "runtime", name, retained)
+    need((home / "current").resolve(strict=True) == retained, "VABC provider changed")
+    verify(retained, "runtime", name)
+    print("SS_LIVE_PROVIDERS=UNCHANGED")
+    need(matched, "VABC repeated exports differ")
+
+
 def check(root, ss, tmp):
     live = root / "out/ss-development/host"
     names = ["lpdump", "lpmake"]
@@ -70,20 +106,7 @@ def check(root, ss, tmp):
     need(all(current(scratch, n) != original[n] for n in names), "replacement failed")
     print("SS_SANDBOX=PASS DRIFT_REJECTED=YES FAILED_BATCH_UNCHANGED=YES REPLACEMENT=PASS")
 
-    old = saved["lpdump"]
-    for i in range(2):
-        new = tmp / ("fresh-" + str(i))
-        new.mkdir()
-        compile_one(root, ss, "host", "lpdump", new)
-        left, right = [verify(run, "host", "lpdump") for run in (old, new)]
-        a, b = [json.loads((run / "provider.json").read_bytes()) for run in (old, new)]
-        print("SS_COMPARE=" + ("retained-vs-fresh" if not i else "fresh-vs-repeat"),
-              "LEFT=" + digest(left), "RIGHT=" + digest(right),
-              "SAME_LAUNCHER=" + str(a["launcher_sha256"] == b["launcher_sha256"]),
-              "SAME_TOOLCHAIN_COMMIT=" + str(a["source_commit"] == b["source_commit"]),
-              "FILES=" + changed(a["files"], b["files"]),
-              "SECTIONS=" + changed(sections(left), sections(right)))
-        old = new
+    compare(root, ss, tmp, "host", "lpdump", saved["lpdump"])
     need(all(current(live, n) == saved[n] for n in names), "live providers changed")
     print("SS_LIVE_PROVIDERS=UNCHANGED")
 
@@ -95,6 +118,7 @@ if __name__ == "__main__":
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         with tempfile.TemporaryDirectory(prefix="tf-ss-check-") as tmp:
-            check(root, ss, Path(tmp).resolve())
+            fn = check_vabc if sys.argv[2:] == ["vabc"] else check
+            fn(root, ss, Path(tmp).resolve())
     finally:
         os.close(fd)

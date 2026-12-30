@@ -26,8 +26,9 @@ usage() {
     cat <<'EOF'
 Usage:
   ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (isolated probes)
-  ./scripts/build --ss host|runtime MODULE ... (retain development providers)
-  ./scripts/build --ss-check (compare lpdump and test isolated provider promotion)
+  ./scripts/build [--ss] host|runtime [MODULE ...] (default: retained SS development providers)
+  ./scripts/build --aosp host|runtime [MODULE] (traditional product build, no SS required)
+  ./scripts/build --ss-check [vabc] (default: lpdump and promotion tests; vabc: compare runtime exports)
   ./scripts/build --ss-verify host|runtime MODULE ... (verify current providers)
   ./scripts/build host
   ./scripts/build runtime
@@ -40,7 +41,7 @@ Examples:
   ./scripts/build runtime adbd.treeforge_bootstrap
   ./scripts/build runtime adbd.treeforge_recovery_diagnostics
 
-The explicit Recovery diagnostics target stages its Toolchain-owned module
+The --aosp Recovery diagnostics target stages its Toolchain-owned module
 in the isolated work tree. If that tree is absent, it prepares it once.
 Do not run source preparation concurrently with this target.
 
@@ -162,18 +163,22 @@ __TREEFORGE_STAGE_RECOVERY_ADB__
 }
 
 if [[ "${1:-}" == --ss-check ]]; then
-    [[ $# == 1 ]] || fail "--ss-check takes no further arguments"
-    exec python3 -B "$SCRIPT_DIR/ss_check.py" "$ROOT"
-fi
-
-if [[ "${1:-}" == --ss || "${1:-}" == --ss-verify ]]; then
-    args=()
-    if [[ "$1" == --ss-verify ]]; then args+=(--verify); fi
     shift
-    exec python3 -B "$SCRIPT_DIR/ss_development.py" "$ROOT" "${args[@]}" "$@"
+    [[ $# == 0 || ( $# == 1 && "${1:-}" == vabc ) ]] || fail "usage: --ss-check [vabc]"
+    exec python3 -B "$SCRIPT_DIR/ss_check.py" "$ROOT" "$@"
 fi
 
-if [[ "${1:-}" == --ss-test ]]; then
+if [[ "${1:-}" == --ss-verify ]]; then
+    shift
+    exec python3 -B "$SCRIPT_DIR/ss_development.py" "$ROOT" --verify "$@"
+fi
+
+BACKEND=ss
+case "${1:-}" in
+    --ss) shift ;;
+    --aosp) BACKEND=aosp; shift ;;
+esac
+if [[ "$BACKEND" == ss && "${1:-}" == --ss-test ]]; then
     shift
     exec python3 -B "$SCRIPT_DIR/ss_probe.py" "$ROOT" "$@"
 fi
@@ -191,7 +196,7 @@ if [[ -z "$MODE" ]]; then
     exit 2
 fi
 
-if [[ $# -gt 2 ]]; then
+if [[ "$BACKEND" == aosp && $# -gt 2 ]]; then
     fail "too many arguments"
 fi
 
@@ -234,6 +239,16 @@ case "$MODE" in
         fail "unknown build mode: $MODE"
         ;;
 esac
+
+echo "TREEFORGE_BUILD_BACKEND=$BACKEND"
+if [[ "$BACKEND" == ss ]]; then
+    shift
+    if [[ $# == 0 ]]; then
+        set -- "${DEFAULT_MODULES[@]}"
+    fi
+    echo "SS_OUTPUT=retained-development RELEASE_ELIGIBLE=NO"
+    exec python3 -B "$SCRIPT_DIR/ss_development.py" "$ROOT" "$MODE" "$@"
+fi
 
 SOURCE_PREPARATION=REUSED
 SOURCE_REBUILDS=0

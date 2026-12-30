@@ -171,6 +171,40 @@ def check_static_cow(path):
     print("SS_HOST_COW_STATIC=PASS", flush=True)
 
 
+HOST_ADB = "adb.treeforge"
+ADB_FILES = ("packages/modules/adb/adb.cpp", "packages/modules/adb/client/commandline.cpp")
+
+
+def stage_host_adb(root, sources, work):
+    files = []
+    for rel in ADB_FILES:
+        src = sources / "aosp" / rel
+        if src.resolve(strict=True) != src or not src.is_file():
+            raise ValueError("invalid host ADB source: " + rel)
+        dst = work / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        files.append(dict(Path=rel, OriginalSHA256=hashlib.sha256(dst.read_bytes()).hexdigest()))
+    delta = (root / "tools/adb/patches/treeforge-host-adb-identity.patch").read_bytes()
+    subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-p1"],
+                   input=delta, cwd=work / "packages/modules/adb", check=True)
+    for item in files:
+        item["SHA256"] = hashlib.sha256((work / item["Path"]).read_bytes()).hexdigest()
+        if item["SHA256"] == item["OriginalSHA256"]:
+            raise ValueError("unchanged TreeForge ADB input")
+    spec = work / "variant.json"
+    spec.write_text(json.dumps(dict(Name=HOST_ADB, Base="adb", Files=files), sort_keys=True))
+    return spec
+
+
+def check_host_adb(path):
+    data = path.read_bytes()
+    if not os.access(path, os.X_OK) or any(token not in data for token in
+            (b"treeforge_host_identity", b"treeforge-info", b"Variant: treeforge")):
+        raise ValueError("missing TreeForge host ADB client/server identity")
+    print("SS_HOST_ADB_IDENTITY=PASS CLIENT=YES SERVER=YES", flush=True)
+
+
 def host_probe(root, ss, name, results):
     if name not in {"adb", "inspect_cow.treeforge"}:
         return probe(ss, "host", [name], results)
@@ -178,15 +212,12 @@ def host_probe(root, ss, name, results):
         work = Path(tmp)
         try:
             if name == "adb":
-                src = ss / "sources/aosp/packages/modules/adb"
-                for leaf in ("adb.cpp", "client/commandline.cpp"):
-                    (work / leaf).parent.mkdir(exist_ok=True)
-                    shutil.copyfile(src / leaf, work / leaf)
-                delta = (root / "tools/adb/patches/treeforge-host-adb-identity.patch").read_bytes()
-                subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1"],
-                               input=delta, cwd=work, check=True)
-                print("SS_HOST_ADB_STAGE=PASS CUSTOM_BUILD=BLOCKED NEEDS_MULTI_FILE_OVERLAY STOCK_PROBE_ONLY=YES", flush=True)
-                return probe(ss, "host", [name], results)
+                spec = stage_host_adb(root, ss / "sources", work)
+                pins = snapshot(work)
+                probe(ss, "host", [name], results, spec)
+                if snapshot(work) != pins:
+                    raise ValueError("host ADB stage drift")
+                return
             # The saved variant names the original inspect_cow translation unit.
             # Apply the owned delta privately and check that contract before export.
             stage(root, ss / "sources", work, "vabc", {name})
@@ -206,7 +237,9 @@ def probe(ss, kind, names, results, host_source=None, *, restage_on_failure=Fals
     print("SS_BATCH=" + kind + " TARGETS=" + ",".join(names), flush=True)
     with tempfile.TemporaryDirectory(prefix="tf-ss-tools-") as tmp:
         out = Path(tmp).resolve()
-        targets = [ALIAS if n == DIAG else n for n in names]
+        targets = [ALIAS if n == DIAG else HOST_ADB if host and n == "adb" else n for n in names]
+        if HOST_ADB in targets and host_source is None:
+            raise ValueError("host ADB requires the TreeForge overlay")
         build_only = names[0] in BUILD_ONLY
         if host:
             flags = ["--host", "--export-host", str(out)]
@@ -241,7 +274,7 @@ def probe(ss, kind, names, results, host_source=None, *, restage_on_failure=Fals
                 print(f"SS_TARGET={key} BLOCKED RC={rc}", flush=True)
                 continue
             try:
-                path = out / "host/linux-x86/bin" / name if host else out / (ALIAS if name == DIAG else name)
+                path = out / "host/linux-x86/bin" / (HOST_ADB if name == "adb" else name) if host else out / (ALIAS if name == DIAG else name)
                 if host and name in {"avbtool", "mkbootimg", "unpack_bootimg"}:
                     if path.is_symlink() or not os.access(path, os.X_OK) or not path.read_bytes().startswith(b"#!/usr/bin/python3"):
                         raise ValueError("invalid Python launcher")
@@ -249,6 +282,8 @@ def probe(ss, kind, names, results, host_source=None, *, restage_on_failure=Fals
                     print(f"SS_TARGET={key} PYTHON=PASS SHA256={hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
                     continue
                 digest = inspect(path, 62 if host else 183)
+                if host and name == "adb":
+                    check_host_adb(path)
                 if host and name == "inspect_cow.treeforge":
                     check_static_cow(path)
             except (OSError, ValueError) as exc:
@@ -277,7 +312,7 @@ def main():
     sources = ss / "sources"
     if not (ss / "ss.sh").is_file() or not (sources / "aosp").is_dir():
         parser.error("invalid SS checkout")
-    print("SS_SCOPE=PROBE HOST=PLATFORM_ONLY RUNTIME=ISOLATED PROVIDER_UPDATE=NO DEVICE_WRITES=NO", flush=True)
+    print("SS_SCOPE=PROBE HOST=TREEFORGE_VARIANTS RUNTIME=ISOLATED PROVIDER_UPDATE=NO DEVICE_WRITES=NO", flush=True)
     results = {}
     fd = os.open(sources, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:

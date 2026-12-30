@@ -2024,6 +2024,19 @@ def main() -> int:
         )
     )
 
+    # Legacy packaging reads product outputs only. Never label them as SS
+    # or silently consume them after retaining a development provider.
+    selection = os.environ.get("TREEFORGE_PACKAGE_BACKEND", "")
+    if selection not in ("", "aosp"):
+        die("SS release packaging is not qualified; refusing product-output substitution")
+    legacy = [p for p in PROVIDERS if p.build_script == "scripts/build"
+              and (not requested_provider_early or p.provider_id == requested_provider_early)]
+    if legacy and (ROOT / "out/ss-development").exists() and selection != "aosp":
+        die("Mixed backend workspace: explicitly set TREEFORGE_PACKAGE_BACKEND=aosp "
+            "to package AOSP product outputs; retained SS exports are development only")
+    if legacy:
+        print("TREEFORGE_PACKAGE_BACKEND=aosp")
+
     if requested_provider_early:
         selected_early = tuple(
             provider
