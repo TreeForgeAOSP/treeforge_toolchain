@@ -111,9 +111,7 @@ index 966696b05b..3fd09064ac 100644
 +
 +    whole_static_libs: [
 +        "libbrotli",
-+        "libcutils",
 +        "libext2_uuid",
-+        "libext4_utils",
 +        "libfstab",
 +        "libsnapuserd_client",
 +    ],
@@ -121,6 +119,8 @@ index 966696b05b..3fd09064ac 100644
 +        "libbase",
 +        "libchrome",
 +        "libcrypto",
++        "libcutils",
++        "libext4_utils",
 +        "libz",
 +    ],
 +
