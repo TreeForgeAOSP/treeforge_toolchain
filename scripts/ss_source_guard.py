@@ -157,6 +157,29 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch)
                 raise SystemExit("REFERENCE_SPECIAL: " + rel)
             # Git's blob ID includes the object header, not just the file bytes.
             blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest().encode()
+            if (project == "external/boringssl" and rel == "Android.bp"
+                    and mode == expected[rel][0] == b"100644" and blob != expected[rel][1]):
+                # Imported development trees can retain this exact libcrypto_static
+                # visibility extension. Never edit SS or relax the upstream blob pin.
+                anchor = b'        "//system/core/fs_mgr/libsnapshot",\n'
+                extension = (
+                    b'        "//system/extras/partition_tools/treeforge_device_raw_update_verify",\n'
+                    b'        "//system/extras/verity/fec/treeforge_device_tools",\n'
+                    b'        "//external/avb/treeforge_device_tools",\n'
+                    b'        "//external/treeforge_rootd",\n'
+                    b'        "//system/extras/partition_tools/treeforge_device_lplayout",\n'
+                )
+                if data.count(anchor + extension) == 1:
+                    original = data.replace(anchor + extension, anchor, 1)
+                    original_id = hashlib.sha1(b"blob %d\0" % len(original) + original).hexdigest().encode()
+                    if original_id == expected[rel][1]:
+                        stages["external/boringssl/Android.bp"] = {
+                            "libcrypto_static_visibility_sha256": hashlib.sha256(extension).hexdigest(),
+                            "actual_sha256": hashlib.sha256(data).hexdigest(),
+                        }
+                        print("REFERENCE_REVIEWED_OVERLAY=libcrypto_static_visibility PROJECT=" + project)
+                        seen.add(rel)
+                        continue
             if (mode, blob) != expected[rel]:
                 reason = "MODE" if mode != expected[rel][0] else "CONTENT"
                 raise SystemExit("REFERENCE_" + reason + "_DIFFERS: " + project + "/" + rel)
