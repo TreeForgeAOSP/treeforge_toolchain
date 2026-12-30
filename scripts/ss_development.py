@@ -1,0 +1,145 @@
+"""Retained SS development artifacts. Never publish or install a probe."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import uuid
+
+from ss_probe import ADB, VABC, NATIVE, BUILD_ONLY, DIAG, inspect, inventory, snapshot, stage
+
+PROFILE = "aosp_tangorpro-bp1a-userdebug"
+PYTHON = {"avbtool", "mkbootimg", "unpack_bootimg"}
+COW = "inspect_cow.treeforge"
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def binary(kind, name):
+    return Path("host/linux-x86/bin") / name if kind == "host" else Path(name)
+
+
+def check_binary(path, kind, name):
+    need(path.is_file() and not path.is_symlink() and os.access(path, os.X_OK), "invalid executable: " + name)
+    if kind == "host" and name in PYTHON:
+        need(path.read_bytes().startswith(b"#!/usr/bin/python3"), "invalid host Python launcher")
+        return digest(path)
+    return inspect(path, 62 if kind == "host" else 183)
+
+
+def verify(run, kind, name):
+    need(run.is_dir() and not run.is_symlink(), "invalid run")
+    meta = run / "provider.json"
+    need(meta.is_file() and not meta.is_symlink(), "missing provider manifest")
+    record = json.loads(meta.read_bytes())
+    payload = run / "payload"
+    need(payload.is_dir() and not payload.is_symlink(), "invalid payload")
+    files = {str(k): v for k, v in snapshot(payload).items()}
+    entry = binary(kind, name)
+    need(record["schema"] == "treeforge.ss.development.v1" and record["backend"] == "ss"
+         and record["kind"] == kind and record["module"] == name and record["run"] == run.name
+         and record["release_eligible"] is False and record["files"] == files
+         and record["executable"] == str(entry)
+         and record["sha256"] == check_binary(payload / entry, kind, name), "SS provider drift: " + name)
+    return payload / entry
+
+
+def compile_one(root, ss, kind, name, run):
+    payload = run / "payload"
+    payload.mkdir(mode=0o700)
+    sources = ss / "sources"
+    flags = ["--host", "--export-host", str(payload)] if kind == "host" else [
+        "--standalone", "--arch", "arm64", "--api", "35", "--export-bin", str(payload)]
+    with tempfile.TemporaryDirectory(prefix="tf_ss_provider_", dir=sources) as tmp:
+        work = Path(tmp)
+        if kind == "runtime":
+            if name in NATIVE:
+                flags += ["--native-product", PROFILE]
+            else:
+                need(name in ADB | VABC, "unknown staged runtime")
+                stage(root, sources, work, "adb" if name in ADB else "vabc", {name})
+        before = snapshot(work)
+        subprocess.run(["sh", "ss.sh", "build", *flags, name], cwd=ss, check=True)
+        need(before == snapshot(work), "staged SS inputs changed")
+    entry = binary(kind, name)
+    if kind == "runtime" and (payload / entry).is_file() and not (payload / entry).is_symlink():
+        (payload / entry).chmod(0o755)
+    sha = check_binary(payload / entry, kind, name)
+    if kind == "runtime":
+        need(set(payload.iterdir()) == {payload / entry}, "unexpected runtime export")
+    record = dict(schema="treeforge.ss.development.v1", backend="ss", kind=kind, module=name,
+                  run=run.name, executable=str(entry), sha256=sha, release_eligible=False,
+                  files={str(k): v for k, v in snapshot(payload).items()},
+                  staged_inputs={str(k): v for k, v in before.items()},
+                  source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
+                  launcher_sha256=digest(ss / "ss.sh"))
+    (run / "provider.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+    verify(run, kind, name)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("root", type=Path)
+    p.add_argument("kind", choices=["host", "runtime"])
+    p.add_argument("modules", nargs="+")
+    p.add_argument("--verify", action="store_true")
+    a = p.parse_args()
+    root = a.root.resolve(strict=True)
+    modules = list(dict.fromkeys(a.modules))
+    need(set(modules) <= inventory(root)[a.kind], "unknown SS tool")
+    need(not set(modules) & (BUILD_ONLY | {DIAG, "adb", COW}),
+         "aggregate, diagnostic, or custom host target is probe-only; refusing stock substitution")
+    base = root / "out/ss-development" / a.kind
+    if a.verify:
+        for name in modules:
+            home = base / name
+            run = (home / "current").resolve(strict=True)
+            need(run.parent == home / "runs", "provider escaped run directory")
+            path = verify(run, a.kind, name)
+            print("SS_PROVIDER_VERIFY=PASS MODULE=" + name + " SHA256=" + digest(path))
+        return
+    ss = Path(os.environ.get("TREEFORGE_SS_ROOT") or root.parent / "soong_silencer_v2").resolve(strict=True)
+    fd = os.open(ss / "sources", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        ready = {}
+        for name in modules:
+            home = base / name
+            runs = home / "runs"
+            runs.mkdir(parents=True, exist_ok=True)
+            need(runs.resolve() == runs, "linked provider directory")
+            run = runs / uuid.uuid4().hex
+            run.mkdir(mode=0o700)
+            try:
+                compile_one(root, ss, a.kind, name, run)
+            except BaseException:
+                shutil.rmtree(run)
+                raise
+            ready[name] = run
+        for name, run in ready.items():
+            verify(run, a.kind, name)
+        for name, run in ready.items():
+            link = run.parent.parent / (".current-" + run.name)
+            link.symlink_to(Path("runs") / run.name)
+            link.replace(link.parent / "current")
+            print(f"SS_DEVELOPMENT_PROVIDER={run} MODULE={name} DEVICE_WRITES=NO")
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
+        raise SystemExit("SS_PROVIDER_BLOCKED: " + str(error))

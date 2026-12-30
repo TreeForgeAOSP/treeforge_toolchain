@@ -91,6 +91,13 @@ def stage(root, sources, work, family, names):
         print("SS_PATCH=PASS NAME=" + name + " SHA256=" + hashlib.sha256(delta).hexdigest(), flush=True)
     bp = work / "Android.bp"
     source = bp.read_text()
+    if names == {"inspect_cow.treeforge"}:
+        block = project_bp(source, names, [])
+        if ('"libsnapshot_cow/inspect_cow.cpp"' not in block or
+                'static_executable: true' not in block):
+            raise ValueError("unexpected custom inspect_cow recipe")
+        bp.unlink()  # --host-source consumes only the translation unit.
+        return
     if adb:
         modules = {"adb_defaults", "adbd_defaults", "libadbd_binary_dependencies"}
         variables = ["tidy_errors"]
@@ -146,7 +153,37 @@ def custom(root, ss, family, names, results):
             raise SystemExit("SS staged source drift: " + family)
 
 
-def probe(ss, kind, names, results):
+def host_probe(root, ss, name, results):
+    if name not in {"adb", "inspect_cow.treeforge"}:
+        return probe(ss, "host", [name], results)
+    with tempfile.TemporaryDirectory(prefix="tf_host_", dir=ss / "sources") as tmp:
+        work = Path(tmp)
+        try:
+            if name == "adb":
+                src = ss / "sources/aosp/packages/modules/adb"
+                for leaf in ("adb.cpp", "client/commandline.cpp"):
+                    (work / leaf).parent.mkdir(exist_ok=True)
+                    shutil.copyfile(src / leaf, work / leaf)
+                delta = (root / "tools/adb/patches/treeforge-host-adb-identity.patch").read_bytes()
+                subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1"],
+                               input=delta, cwd=work, check=True)
+                print("SS_HOST_ADB_STAGE=PASS CUSTOM_BUILD=BLOCKED NEEDS_MULTI_FILE_OVERLAY STOCK_PROBE_ONLY=YES", flush=True)
+                return probe(ss, "host", [name], results)
+            # The saved variant names the original inspect_cow translation unit.
+            # Apply the owned delta privately and check that contract before export.
+            stage(root, ss / "sources", work, "vabc", {name})
+            cpp = work / "libsnapshot_cow/inspect_cow.cpp"
+            pins = snapshot(work)
+            print("SS_HOST_COW=SOURCE_PROBE ONLY_STATIC_LINK_CONTRACT_UNVERIFIED=YES", flush=True)
+            probe(ss, "host", [name], results, cpp)
+            if snapshot(work) != pins:
+                raise ValueError("host stage drift")
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            results["host:" + name] = "STAGE_BLOCKED"
+            print(f"SS_HOST_STAGE_BLOCKED={name} REASON={error}", flush=True)
+
+
+def probe(ss, kind, names, results, host_source=None):
     host = kind == "host"
     print("SS_BATCH=" + kind + " TARGETS=" + ",".join(names), flush=True)
     with tempfile.TemporaryDirectory(prefix="tf-ss-tools-") as tmp:
@@ -155,6 +192,8 @@ def probe(ss, kind, names, results):
         build_only = names[0] in BUILD_ONLY
         if host:
             flags = ["--host", "--export-host", str(out)]
+            if host_source is not None:
+                flags += ["--host-source", str(host_source)]
         else:
             flags = ["--standalone", "--arch", "arm64", "--api", "35"]
             if names[0] in NATIVE:
@@ -183,6 +222,12 @@ def probe(ss, kind, names, results):
                 continue
             try:
                 path = out / "host/linux-x86/bin" / name if host else out / (ALIAS if name == DIAG else name)
+                if host and name in {"avbtool", "mkbootimg", "unpack_bootimg"}:
+                    if path.is_symlink() or not os.access(path, os.X_OK) or not path.read_bytes().startswith(b"#!/usr/bin/python3"):
+                        raise ValueError("invalid Python launcher")
+                    results[key] = "PYTHON"
+                    print(f"SS_TARGET={key} PYTHON=PASS SHA256={hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
+                    continue
                 digest = inspect(path, 62 if host else 183)
             except (OSError, ValueError) as exc:
                 results[key] = "INVALID_EXPORT"
@@ -220,7 +265,7 @@ def main():
             if kind == "host":
                 # SS --host currently accepts exactly one root per invocation.
                 for name in names:
-                    probe(ss, kind, [name], results)
+                    host_probe(root, ss, name, results)
             elif names:
                 requested = set(names)
                 if requested - ADB - VABC - NATIVE:
@@ -231,9 +276,9 @@ def main():
                 custom(root, ss, "vabc", requested & VABC, results)
     finally:
         os.close(fd)
-    blocked = [key for key, status in results.items() if status not in {"ELF", "BUILD_ONLY"}]
+    blocked = [key for key, status in results.items() if status not in {"ELF", "PYTHON", "BUILD_ONLY"}]
     counts = list(results.values())
-    print(f"SS_TOOLCHAIN_ELF={counts.count('ELF')}/{len(results)} BUILD_ONLY={counts.count('BUILD_ONLY')} PROVIDERS_QUALIFIED=NO")
+    print(f"SS_TOOLCHAIN_ELF={counts.count('ELF')}/{len(results)} PYTHON={counts.count('PYTHON')} BUILD_ONLY={counts.count('BUILD_ONLY')} PROVIDERS_QUALIFIED=NO")
     if blocked:
         print("SS_BLOCKED=" + ",".join(blocked))
         return 1

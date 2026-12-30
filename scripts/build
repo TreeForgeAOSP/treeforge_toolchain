@@ -25,7 +25,9 @@ fail() {
 usage() {
     cat <<'EOF'
 Usage:
-  ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (isolated runtime patches; platform-only host probes)
+  ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (isolated probes)
+  ./scripts/build --ss host|runtime MODULE ... (retain development providers)
+  ./scripts/build --ss-verify host|runtime MODULE ... (verify current providers)
   ./scripts/build host
   ./scripts/build runtime
   ./scripts/build host <module>
@@ -157,6 +159,13 @@ update(bp, old_bp, new_bp)
 update(staged, old_src, new_src)
 __TREEFORGE_STAGE_RECOVERY_ADB__
 }
+
+if [[ "${1:-}" == --ss || "${1:-}" == --ss-verify ]]; then
+    args=()
+    if [[ "$1" == --ss-verify ]]; then args+=(--verify); fi
+    shift
+    exec python3 -B "$SCRIPT_DIR/ss_development.py" "$ROOT" "${args[@]}" "$@"
+fi
 
 if [[ "${1:-}" == --ss-test ]]; then
     shift
