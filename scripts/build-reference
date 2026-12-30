@@ -35,8 +35,7 @@ fail() {
 usage() {
     cat <<'USAGE'
 Usage:
-  ./scripts/build-reference host <module>
-  ./scripts/build-reference runtime <module>
+  ./scripts/build-reference [--ss|--aosp] host|runtime <module>
 
 Build an unmodified pinned AOSP reference module.
 
@@ -45,7 +44,7 @@ This command:
   - verifies the owning project revision
   - refuses tracked source modifications
   - builds only the requested module
-  - writes only to out/build/aosp
+  - defaults to SS under out/ss-reference; --aosp uses out/build/aosp
 
 It does not:
   - reconstruct TreeForge source
@@ -57,6 +56,15 @@ USAGE
 }
 
 
+BACKEND=ss
+case "${1:-}" in
+    --ss) shift ;;
+    --aosp) BACKEND=aosp; shift ;;
+esac
+if [[ "$BACKEND" == ss ]]; then
+    SS_ROOT="${TREEFORGE_SS_ROOT:-$WORKSPACE/soong_silencer_v2}"
+    AOSP="$SS_ROOT/sources/aosp"
+fi
 MODE="${1:-}"
 MODULE="${2:-}"
 
@@ -77,8 +85,11 @@ fi
 test -f "$MATRIX" ||
     fail "tool build matrix missing: $MATRIX"
 
-test -f "$AOSP/build/envsetup.sh" ||
+if [[ "$BACKEND" == ss ]]; then
+    test -f "$SS_ROOT/ss.sh" || fail "SS reference checkout missing: $SS_ROOT"
+elif [[ ! -f "$AOSP/build/envsetup.sh" ]]; then
     fail "AOSP source missing: $AOSP"
+fi
 
 
 mapfile -t META < <(
@@ -143,6 +154,74 @@ SOURCE_PATH="${META[1]}"
 SOURCE_PROJECT="${META[2]}"
 SOURCE_REVISION="${META[3]}"
 PRODUCT="${META[4]}"
+
+echo "TREEFORGE_REFERENCE_BACKEND=$BACKEND"
+if [[ "$BACKEND" == ss ]]; then
+    exec python3 -B - "$ROOT" "$SS_ROOT" "$MODE" "$MODULE" "$SOURCE_PATH" "$SOURCE_REVISION" <<'SS_REFERENCE'
+import fcntl, hashlib, json, os, subprocess, sys, tempfile, uuid
+from pathlib import Path
+root, ss = (Path(v).resolve(strict=True) for v in sys.argv[1:3])
+kind, name, project, revision = sys.argv[3:]
+sys.path.insert(0, str(root / "scripts"))
+from ss_probe import inspect, snapshot
+from ss_development import PROFILE, PYTHON, need
+sources = ss / "sources"
+owner = sources / "aosp" / project
+def source_guard():
+    need(owner.resolve(strict=True) == owner, "linked SS source project")
+    def git(*args):
+        return subprocess.check_output(["git", "-C", owner, *args], text=True).strip()
+    need(Path(git("rev-parse", "--show-toplevel")).resolve() == owner and
+         git("rev-parse", "HEAD") == revision and not git("status", "--porcelain", "--untracked-files=no"),
+         "SS reference source differs from pinned AOSP project")
+fd = os.open(sources, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    source_guard()
+    need(name != "com.android.adbd", "APEX reference requires explicit --aosp; no executable substitution")
+    home = root / "out/ss-reference" / kind / name
+    runs = home / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    need(runs.resolve() == runs, "linked reference output")
+    key = uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(dir=runs) as temp:
+        run = Path(temp)
+        payload = run / "payload"
+        payload.mkdir(mode=0o700)
+        if kind == "host":
+            flags = ["--host", "--export-host", payload]
+            exe = payload / "host/linux-x86/bin" / name
+        else:
+            flags = ["--standalone", "--arch", "arm64", "--api", "35",
+                     "--native-product", PROFILE, "--export-bin", payload]
+            exe = payload / name
+        subprocess.run(["sh", "ss.sh", "build", *flags, name], cwd=ss, check=True)
+        source_guard()
+        files = {str(k): v for k,v in snapshot(payload).items()}
+        entry = str(exe.relative_to(payload))
+        if kind == "runtime" and entry in files:
+            exe.chmod(0o755)
+        need(entry in files and os.access(exe, os.X_OK), "missing reference executable")
+        if kind == "host" and name in PYTHON:
+            need(exe.read_bytes().startswith(b"#!/usr/bin/python3"), "invalid reference launcher")
+        else:
+            need(inspect(exe, 62 if kind == "host" else 183) == files[entry], "invalid reference ELF")
+        if name == "adb":
+            need(b"treeforge_host_identity" not in exe.read_bytes(), "patched ADB is not a stock reference")
+        record = dict(schema="treeforge.ss.reference.v1", backend="ss", module=name, kind=kind,
+                      source=project, revision=revision, executable=entry, files=files, run=key,
+                      launcher_sha256=hashlib.sha256((ss/"ss.sh").read_bytes()).hexdigest(),
+                      release_eligible=False)
+        (run / "provider.json").write_text(json.dumps(record, sort_keys=True, indent=2)+"\n")
+        run.rename(runs / key)
+    alias = home / (".current-" + key)
+    alias.symlink_to(Path("runs") / key)
+    alias.replace(home / "current")
+    print("TREEFORGE_REFERENCE_BUILD=PASS BACKEND=ss MODULE=" + name + " SHA256=" + files[entry])
+finally:
+    os.close(fd)
+SS_REFERENCE
+fi
 
 SOURCE_ROOT="$AOSP/$SOURCE_PATH"
 

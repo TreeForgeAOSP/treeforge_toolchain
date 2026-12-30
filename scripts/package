@@ -2029,9 +2029,9 @@ def main() -> int:
     selection = os.environ.get("TREEFORGE_PACKAGE_BACKEND", "")
     if selection not in ("", "aosp"):
         die("SS release packaging is not qualified; refusing product-output substitution")
-    legacy = [p for p in PROVIDERS if p.build_script == "scripts/build"
+    legacy = [p for p in PROVIDERS if (p.build_script in ("scripts/build", "scripts/build-reference") or p.source_line == "aosp")
               and (not requested_provider_early or p.provider_id == requested_provider_early)]
-    if legacy and (ROOT / "out/ss-development").exists() and selection != "aosp":
+    if legacy and any((ROOT / "out" / folder).exists() for folder in ("ss-development", "ss-reference")) and selection != "aosp":
         die("Mixed backend workspace: explicitly set TREEFORGE_PACKAGE_BACKEND=aosp "
             "to package AOSP product outputs; retained SS exports are development only")
     if legacy:
