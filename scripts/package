@@ -2484,13 +2484,31 @@ def ss_candidates(work, ss, rows):
         exe = root / row["executable"]
         put(exe, payload / "bin" / ("inspect_cow" if name == "inspect_cow.treeforge" else name))
         base = root / "host/linux-x86"
+        # SS Python zip launchers prepend their own bin directory to PATH.
+        # Keep only declared helper edges, bound to independently verified inputs.
+        helpers = {"mkbootimg": {"avbtool", "fec"}, "avbtool": {"fec"}}.get(name, set())
+        pending = list(row["needed"])
+        for helper in sorted(helpers):
+            sibling = base / "bin" / helper
+            expected = inputs[("development", "host", helper)]
+            need(sibling.is_file() and os.access(sibling, os.X_OK)
+                 and sha256_file(sibling) == expected["sha256"], "missing or stale helper: " + helper)
+            put(sibling, payload / "bin" / helper)
+            pending.extend(expected["needed"])
         for item in root.rglob("*"):
             if not item.is_file() or item == exe or item.is_relative_to(base / "lib64"):
+                continue
+            if item.parent == base / "bin" and item.name in helpers:
+                continue
+            if name == "adb" and row["line"] == "development" and item == root / "host/variant.json":
+                receipt = json.loads((root.parent / "provider.json").read_bytes())
+                need(sha256_file(item) == receipt["staged_inputs"]["variant.json"], "ADB variant drift")
+                put(item, payload.parent / "ss/adb-variant.json")
                 continue
             need(item.is_relative_to(base) and (item.suffix in (".py", ".zip", ".pyz")
                  or item.is_relative_to(base / "lib")), "unmapped export: " + str(item.relative_to(root)))
             put(item, payload / item.relative_to(base))
-        pending, seen = list(row["needed"]), set()
+        seen = set()
         while pending:
             lib = pending.pop()
             if lib in seen or lib in system:
@@ -2562,7 +2580,21 @@ def ss_candidates(work, ss, rows):
                             put(lib, dest / "lib64" / lib.name)
                         put(runtime / "manifest.json", package / "ss/runtime.json")
                     if name == "treeforge-bootstrap-adbd":
+                        busy = ROOT / "out/build/treeforge/busybox/arm64"
+                        binary = busy / "payload/bin/busybox"
+                        need(binary.is_file(), "missing BusyBox; run bash ./scripts/build-busybox")
+                        inspect(binary, 183)
+                        need(dependencies(binary) == {"interpreter": None, "needed": []},
+                             "Bootstrap requires static BusyBox")
+                        for rel in ("busybox.config", "musl-cross-make.revision", "musl-cross-make.config",
+                                    "source-date-epoch", "source/busybox-1.36.1.tar.bz2",
+                                    "legal/busybox/GPL-2.0", "legal/musl/COPYRIGHT"):
+                            put(busy / rel, package / "ss/busybox" / rel)
+                        need(sha256_file(package / "ss/busybox/source/busybox-1.36.1.tar.bz2") ==
+                             "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314",
+                             "BusyBox source archive drift")
                         stage_bootstrap_shell(p, payload, [])
+                        need(sha256_file(dest / "bin/busybox") == sha256_file(binary), "BusyBox copy drift")
             copy_metadata(p, package, source_root=ss / "sources/aosp")
             legal = json.loads((package / "legal/LEGAL-SOURCES.json").read_bytes())
             need(legal["upstream_legal_files"] > 0, "no upstream legal files")
