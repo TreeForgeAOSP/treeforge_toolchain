@@ -35,12 +35,16 @@ fail() {
 usage() {
     cat <<'USAGE'
 Usage:
-  ./scripts/build-reference [--ss|--aosp] host|runtime <module>
+  ./scripts/build-reference [--ss|--aosp] [--fetch-reference] host|runtime <module>
+
+SS verifies the owning project's files against the pinned Git tree.
+--fetch-reference permits a shallow fetch of that project only if absent.
+The bare cache lives in out/reference-git; SS sources are never replaced.
 
 Build an unmodified pinned AOSP reference module.
 
 This command:
-  - uses the pristine AOSP source checkout
+  - uses the selected backend source tree
   - verifies the owning project revision
   - refuses tracked source modifications
   - builds only the requested module
@@ -61,6 +65,13 @@ case "${1:-}" in
     --ss) shift ;;
     --aosp) BACKEND=aosp; shift ;;
 esac
+REFERENCE_CHECKOUT="$AOSP"
+FETCH_REFERENCE=no
+if [[ "${1:-}" == --fetch-reference ]]; then
+    [[ "$BACKEND" == ss ]] || fail "--fetch-reference is SS-only"
+    FETCH_REFERENCE=yes
+    shift
+fi
 if [[ "$BACKEND" == ss ]]; then
     SS_ROOT="${TREEFORGE_SS_ROOT:-$WORKSPACE/soong_silencer_v2}"
     AOSP="$SS_ROOT/sources/aosp"
@@ -157,27 +168,109 @@ PRODUCT="${META[4]}"
 
 echo "TREEFORGE_REFERENCE_BACKEND=$BACKEND"
 if [[ "$BACKEND" == ss ]]; then
-    exec python3 -B - "$ROOT" "$SS_ROOT" "$MODE" "$MODULE" "$SOURCE_PATH" "$SOURCE_REVISION" <<'SS_REFERENCE'
+    exec python3 -B - "$ROOT" "$SS_ROOT" "$MODE" "$MODULE" "$SOURCE_PATH" "$SOURCE_REVISION" "$SOURCE_PROJECT" "$REFERENCE_CHECKOUT" "$FETCH_REFERENCE" <<'SS_REFERENCE'
 import fcntl, hashlib, json, os, subprocess, sys, tempfile, uuid
 from pathlib import Path
 root, ss = (Path(v).resolve(strict=True) for v in sys.argv[1:3])
-kind, name, project, revision = sys.argv[3:]
+kind, name, project, revision, upstream, reference, fetch = sys.argv[3:]
 sys.path.insert(0, str(root / "scripts"))
 from ss_probe import inspect, snapshot
 from ss_development import PROFILE, PYTHON, need
 sources = ss / "sources"
 owner = sources / "aosp" / project
-def source_guard():
+# A flattened SS import has no per-project HEAD. Compare its files to
+# the locked Git tree, never to the enclosing SS repository's status.
+import re, stat
+need(re.fullmatch(r"[0-9a-f]{40}", revision) and
+     re.fullmatch(r"[A-Za-z0-9_+./-]+", upstream) and ".." not in upstream.split("/"),
+     "invalid pinned AOSP identity")
+need(owner.resolve(strict=True) == owner and owner.is_dir(), "linked or missing SS source project")
+env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
+env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+def git(repo, *args, **kw):
+    return subprocess.run(["git", "--git-dir", str(repo), *args], env=env, **kw)
+
+def reference_tree():
+    cached = root / "out/reference-git" / (project + ".git")
+    candidates = [owner / ".git", cached]
+    for checkout in (sources / "aosp", Path(reference).expanduser().resolve()):
+        candidates.extend([checkout / project / ".git",
+                           checkout / ".repo/projects" / (project + ".git"),
+                           checkout / ".repo/project-objects" / (upstream + ".git")])
+    repo = None
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        if git(candidate, "cat-file", "-e", revision + "^{commit}", capture_output=True).returncode == 0:
+            repo = candidate
+            break
+    if repo is None:
+        if fetch != "yes":
+            raise SystemExit("REFERENCE_PIN_MISSING: " + project + " " + revision +
+                             "; use --fetch-reference once or set TREEFORGE_AOSP_SOURCE to a pinned checkout")
+        need(cached.resolve() == cached, "linked reference cache")
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        if not cached.exists():
+            subprocess.run(["git", "init", "--bare", "--quiet", str(cached)], env=env, check=True)
+        need(git(cached, "rev-parse", "--is-bare-repository", check=True,
+                 capture_output=True).stdout.strip() == b"true", "invalid bare reference cache")
+        git(cached, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--depth=1",
+            "https://android.googlesource.com/" + upstream, revision, check=True)
+        repo = cached
+    def read(*args):
+        return git(repo, *args, check=True, stdout=subprocess.PIPE).stdout
+    need(read("cat-file", "-t", revision).strip() == b"commit", "reference is not a commit")
+    tree = read("rev-parse", revision + "^{tree}").decode().strip()
+    expected = {}
+    for row in read("ls-tree", "-rz", "--full-tree", revision).split(b"\0"):
+        if not row:
+            continue
+        meta, rel = row.split(b"\t", 1)
+        mode, typ, oid = meta.split()
+        need(typ == b"blob" and mode in (b"100644", b"100755", b"120000"),
+             "unsupported reference entry: " + os.fsdecode(rel))
+        expected[os.fsdecode(rel)] = (mode, oid)
+    need(expected, "empty AOSP reference tree")
+    return tree, expected
+
+def source_guard(expected):
     need(owner.resolve(strict=True) == owner, "linked SS source project")
-    def git(*args):
-        return subprocess.check_output(["git", "-C", owner, *args], text=True).strip()
-    need(Path(git("rev-parse", "--show-toplevel")).resolve() == owner and
-         git("rev-parse", "HEAD") == revision and not git("status", "--porcelain", "--untracked-files=no"),
-         "SS reference source differs from pinned AOSP project")
+    seen = set()
+    def paths(folder):
+        for child in sorted(folder.iterdir()):
+            if child == owner / ".git":
+                continue
+            if stat.S_ISDIR(child.lstat().st_mode):
+                yield from paths(child)
+            else:
+                yield child
+    for path in paths(owner):
+        rel = path.relative_to(owner).as_posix()
+        info = path.lstat()
+        if rel not in expected:
+            raise SystemExit("REFERENCE_EXTRA: " + project + "/" + rel)
+        if stat.S_ISLNK(info.st_mode):
+            mode, data = b"120000", os.fsencode(os.readlink(path))
+        elif stat.S_ISREG(info.st_mode):
+            mode = b"100755" if info.st_mode & stat.S_IXUSR else b"100644"
+            data = path.read_bytes()
+        else:
+            raise SystemExit("REFERENCE_SPECIAL: " + rel)
+        # Git's blob ID includes the object header, not just the file bytes.
+        blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest().encode()
+        if (mode, blob) != expected[rel]:
+            reason = "MODE" if mode != expected[rel][0] else "CONTENT"
+            raise SystemExit("REFERENCE_" + reason + "_DIFFERS: " + project + "/" + rel)
+        seen.add(rel)
+    missing = expected.keys() - seen
+    if missing:
+        raise SystemExit("REFERENCE_MISSING: " + project + "/" + min(missing))
+    print("REFERENCE_TREE=PASS PROJECT=" + project + " FILES=" + str(len(seen)) + " TREE=" + tree)
 fd = os.open(sources, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
-    source_guard()
+    tree, expected = reference_tree()
+    source_guard(expected)
     need(name != "com.android.adbd", "APEX reference requires explicit --aosp; no executable substitution")
     home = root / "out/ss-reference" / kind / name
     runs = home / "runs"
@@ -196,7 +289,7 @@ try:
                      "--native-product", PROFILE, "--export-bin", payload]
             exe = payload / name
         subprocess.run(["sh", "ss.sh", "build", *flags, name], cwd=ss, check=True)
-        source_guard()
+        source_guard(expected)
         files = {str(k): v for k,v in snapshot(payload).items()}
         entry = str(exe.relative_to(payload))
         if kind == "runtime" and entry in files:
@@ -209,7 +302,8 @@ try:
         if name == "adb":
             need(b"treeforge_host_identity" not in exe.read_bytes(), "patched ADB is not a stock reference")
         record = dict(schema="treeforge.ss.reference.v1", backend="ss", module=name, kind=kind,
-                      source=project, revision=revision, executable=entry, files=files, run=key,
+                      source=project, revision=revision, source_tree=tree, source_files=len(expected),
+                      executable=entry, files=files, run=key,
                       launcher_sha256=hashlib.sha256((ss/"ss.sh").read_bytes()).hexdigest(),
                       release_eligible=False)
         (run / "provider.json").write_text(json.dumps(record, sort_keys=True, indent=2)+"\n")
