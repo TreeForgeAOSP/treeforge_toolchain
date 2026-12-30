@@ -97,6 +97,8 @@ def compile_one(root, ss, kind, name, run):
     flags = ["--host", "--export-host", str(payload)] if kind == "host" else [
         "--standalone", "--arch", "arm64", "--api", "35",
         "--export-runtime" if closure else "--export-bin", str(payload)]
+    if closure:
+        flags.append("--runtime-evidence")
     with tempfile.TemporaryDirectory(prefix="tf_ss_provider_", dir=sources) as tmp:
         work = Path(tmp)
         if kind == "host" and name == "adb":

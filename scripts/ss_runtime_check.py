@@ -20,6 +20,39 @@ TARGETS = {
 }
 
 
+def check_evidence(folder, manifest, doc):
+    path = folder / "evidence.json"
+    need(path.is_file() and path.resolve(strict=True) == path and
+         0 < path.stat().st_size <= 512 * 1024 * 1024, "missing or unsafe SS runtime evidence")
+    report = json.loads(path.read_bytes())
+    need(report.get("Version") == 1 and report.get("ManifestSHA256") == digest(manifest)
+         and report.get("ReleaseReady") is False and report.get("Limitations"),
+         "unbound SS diagnostic evidence")
+    plans = report["Plans"]
+    need([p["Role"] for p in plans] == ["interpreter", "executable"], "wrong SS evidence roles")
+    counts = {}
+    for plan in plans:
+        need(plan["Image"] == doc["Image"] and plan["Actions"] and plan["Modules"],
+             "incomplete runtime evidence plan: " + plan["Role"])
+        modules = plan["Modules"]
+        counts[plan["Role"]] = dict(
+            modules=len(modules), actions=len(plan["Actions"]),
+            module_gaps=sum(bool(m["Terms"].get("Gaps")) for m in modules),
+            unresolved_inputs=len(plan.get("UnresolvedInputs") or []),
+            unavailable_outputs=len(plan.get("UnavailableOutputs") or []))
+    bound = 0
+    for item in doc["Artifacts"]:
+        if item["Image"] == "toolchain":
+            continue
+        plan = plans[0 if item["Path"] == "bin/linker64" else 1]
+        observed = (plan.get("OutputSHA256") or {}).get(item["BuildOutput"])
+        if observed is not None:
+            need(observed == item["SHA256"], "SS evidence output drift: " + item["Path"])
+            bound += 1
+    return dict(sha256=digest(path), plans=counts, matched_outputs=bound,
+                artifacts=len(doc["Artifacts"]), release_ready=False)
+
+
 def verify(folder, name, selection):
     manifest = folder / "manifest.json"
     need(manifest.resolve(strict=True) == manifest and manifest.stat().st_size <= 1048576, "manifest path")
@@ -28,7 +61,8 @@ def verify(folder, name, selection):
          and doc["Target"] == name and doc["Selection"] == selection
          and doc["Image"] == "recovery" and doc["InterpreterModule"] == "linker.recovery"
          and isinstance(doc["InterpreterProfile"], str) and doc["InterpreterProfile"], "Recovery identity")
-    graph, paths, records = {}, {"manifest.json"}, {}
+    evidence = check_evidence(folder, manifest, doc)
+    graph, paths, records = {}, {"manifest.json", "evidence.json"}, {}
     need(3 <= len(doc["Artifacts"]) <= 512, "artifact count")
     for item in doc["Artifacts"]:
         key, rel = item["SONAME"], item["Path"]
@@ -80,7 +114,7 @@ def verify(folder, name, selection):
         need(sorted(seen) == (records[key]["Transitive"] or []), "transitive mismatch: " + key)
         if not key:
             need(set(graph) == seen | {"", "ld-android.so"}, "unused library")
-    return dict(module=name, selection=selection, profile=doc["InterpreterProfile"],
+    return dict(module=name, selection=selection, profile=doc["InterpreterProfile"], evidence=evidence,
                 libraries=len(graph)-2, manifest_sha256=digest(manifest))
 
 
@@ -102,7 +136,7 @@ def main(root, targets):
             try:
                 with tempfile.TemporaryDirectory(dir=base) as tmp:
                     out = Path(tmp)
-                    flags = ["--standalone", "--arch", "arm64", "--api", "35", "--export-runtime", str(out)]
+                    flags = ["--standalone", "--arch", "arm64", "--api", "35", "--export-runtime", str(out), "--runtime-evidence"]
                     with tempfile.TemporaryDirectory(prefix="tf_ss_provider_", dir=sources) as work:
                         work = Path(work)
                         if selection == "native":

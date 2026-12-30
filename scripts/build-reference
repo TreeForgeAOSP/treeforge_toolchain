@@ -220,6 +220,8 @@ try:
             flags = ["--standalone", "--arch", "arm64", "--api", "35",
                      "--native-product", PROFILE, "--export-runtime" if closure else "--export-bin", payload]
             exe = payload / name
+        if closure:
+            flags.append("--runtime-evidence")
         subprocess.run(["sh", "ss.sh", "build", *flags, name], cwd=ss, check=True)
         need(checked_tree() == (tree, file_count, stages), "reference tree changed during build")
         if closure:

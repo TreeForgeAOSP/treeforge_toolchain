@@ -27,6 +27,7 @@ usage() {
 Usage:
   ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (isolated probes)
   ./scripts/build --ss-runtime-check [MODULE ...] (four Recovery closures by default)
+  ./scripts/build --ss-runtime-evidence (refresh six SS runtimes and check candidate archives)
   ./scripts/build [--ss] host|runtime [MODULE ...] (default: retained SS development providers)
   ./scripts/build --aosp host|runtime [MODULE] (traditional product build, no SS required)
   ./scripts/build --ss-check [vabc] (default: lpdump and promotion tests; vabc: compare runtime exports)
@@ -162,6 +163,27 @@ update(bp, old_bp, new_bp)
 update(staged, old_src, new_src)
 __TREEFORGE_STAGE_RECOVERY_ADB__
 }
+
+if [[ "${1:-}" == --ss-runtime-evidence ]]; then
+    [[ $# == 1 ]] || fail "usage: --ss-runtime-evidence"
+    failed=0
+    for module in adbd.recovery fastbootd; do
+        printf 'SS_EVIDENCE_START=reference/%s\n' "$module"
+        if ! bash "$SCRIPT_DIR/build-reference" --ss runtime "$module"; then
+            printf 'SS_EVIDENCE_FAILED=reference/%s\n' "$module" >&2
+            failed=1
+        fi
+    done
+    for module in adbd.treeforge_bootstrap adbd.treeforge_recovery fastbootd treeforge-vabc-coordinator; do
+        printf 'SS_EVIDENCE_START=development/%s\n' "$module"
+        if ! bash "$SCRIPT_DIR/build" --ss runtime "$module"; then
+            printf 'SS_EVIDENCE_FAILED=development/%s\n' "$module" >&2
+            failed=1
+        fi
+    done
+    [[ "$failed" == 0 ]] || fail "runtime evidence incomplete; candidate review not run"
+    exec "$SCRIPT_DIR/release" --ss-candidates
+fi
 
 if [[ "${1:-}" == --ss-runtime-check ]]; then
     shift

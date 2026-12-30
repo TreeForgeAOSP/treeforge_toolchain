@@ -2548,7 +2548,7 @@ def ss_candidates(work, ss, rows):
 
     # Check the complete selected runtime set, not just the libraries listed in
     # the older consumer contract. Never choose a winning producer by order.
-    runtime_inputs, owners = {}, {}
+    runtime_inputs, owners, diagnostics = {}, {}, {}
     for provider in PROVIDERS:
         if provider.kind != "runtime":
             continue
@@ -2562,6 +2562,14 @@ def ss_candidates(work, ss, rows):
              "runtime manifest drift: " + provider.provider_id)
         doc = json.loads(manifest.read_bytes())
         runtime_inputs[provider.provider_id] = doc
+        evidence = row["recovery_closure"]["evidence"]
+        need(sha256_file(manifest.parent / "evidence.json") == evidence["sha256"],
+             "runtime diagnostic drift: " + provider.provider_id)
+        diagnostics[provider.provider_id] = (evidence, manifest.parent / "evidence.json")
+        print("SS_RUNTIME_EVIDENCE=" + provider.provider_id,
+              "OUTPUTS=" + str(evidence["matched_outputs"]) + "/" + str(evidence["artifacts"]),
+              "MODULE_GAPS=" + str(sum(x["module_gaps"] for x in evidence["plans"].values())),
+              "UNRESOLVED_INPUTS=" + str(sum(x["unresolved_inputs"] for x in evidence["plans"].values())))
         for item in doc["Artifacts"]:
             if not item["SONAME"]:
                 continue
@@ -2571,6 +2579,26 @@ def ss_candidates(work, ss, rows):
     for path, groups in sorted(conflicts.items()):
         print("SS_SHARED_PATH_CONFLICT=" + path, json.dumps(groups, sort_keys=True))
     print("SS_SHARED_PATHS=" + str(len(owners)) + " CONFLICTS=" + str(len(conflicts)))
+    # Keep full diagnostic plans local. Report only the relevant link fingerprints
+    # for conflicting libraries; these are not source-sharing clearances.
+    comparison = {}
+    for provider, (summary, evidence_path) in diagnostics.items():
+        if not conflicts:
+            break
+        plan = json.loads(evidence_path.read_bytes())["Plans"][1]
+        for item in runtime_inputs[provider]["Artifacts"]:
+            path = "/system/" + item["Path"]
+            if path not in conflicts:
+                continue
+            actions = [a for a in plan["Actions"] if item["BuildOutput"] in (a["Outputs"] or [])]
+            comparison.setdefault(path, {})[provider] = dict(
+                sha256=item["SHA256"], selection=runtime_inputs[provider]["Selection"],
+                evidence=summary["sha256"], actions=[
+                    dict(tool=a["ToolIdentity"], args=a["ArgumentsSHA256"], env=a["EnvironmentSHA256"],
+                         flags=a["FlagSHA256"]) for a in actions])
+    json_write(work / "ss-runtime-comparison.json", dict(
+        schema="treeforge.ss.runtime-comparison.v1", conflicts=comparison,
+        diagnostics={name: value[0] for name, value in diagnostics.items()}, release_eligible=False))
     lock_path = ROOT / "manifests" / ANDROID_RELEASE / "revisions.json"
     pins = {x["path"]: x for x in json.loads(lock_path.read_bytes())["projects"]}
 
@@ -2590,7 +2618,7 @@ def ss_candidates(work, ss, rows):
                 roots.append(dict(path=path, sha256=item["SHA256"], module=item["Module"],
                                   image=item["Image"], producer=item["Producer"],
                                   soname=item["SONAME"], needed=item["Needed"] or []))
-            report.update(runtime_roots=roots, selection=doc["Selection"],
+            report.update(runtime_roots=roots, ss_diagnostics=diagnostics[name][0], selection=doc["Selection"],
                           interpreter_profile=doc["InterpreterProfile"])
             collisions = {k: v for k, v in conflicts.items() if any(name in providers for providers in v.values())}
             report["incompatible_shared_paths"] = collisions
@@ -2646,7 +2674,7 @@ def ss_candidates(work, ss, rows):
             notice_matches = notice.is_file() and sha256_file(notice) == contract["compliance"]["notice"]["sha256"]
             report["historical_only"] = dict(source_share_sha256=sha256_file(baseline), projects=compared,
                                               retained_notice_matches=notice_matches)
-            report["fresh_policy_status"] = "MISSING_SS_LINK_LICENSE_GRAPH"
+            report["fresh_policy_status"] = "SS_DIAGNOSTICS_ONLY_POLICY_NOT_RUN"
             print("SS_POLICY_INPUTS=" + name + " ROOTS=" + str(len(report["runtime_roots"]))
                   + " BASELINE_PINS=" + str(sum(x["pin_matches"] for x in compared.values()))
                   + "/" + str(len(compared)) + " HISTORICAL_NOTICE=" + str(notice_matches)
