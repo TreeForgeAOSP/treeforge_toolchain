@@ -81,10 +81,8 @@ index 966696b05b..3fd09064ac 100644
 +    name: "treeforge-vabc-coordinator",
 +    stem: "treeforge-vabc-coordinator",
 +
-+    defaults: [
-+        "fs_mgr_defaults",
-+        "libsnapshot_cow_defaults",
-+    ],
++    // COW defaults also pull shared liblog into this already embedded link.
++    defaults: ["fs_mgr_defaults"],
 +
 +    // Keep snapshot exports on the library, not the executable.
 +    cflags: ["-D_FILE_OFFSET_BITS=64"],
@@ -105,6 +103,8 @@ index 966696b05b..3fd09064ac 100644
 +        "libfs_mgr",
 +        "liblp",
 +        "libdm",
++        "liblz4",
++        "libzstd",
 +        "update_metadata-protos",
 +        "libprotobuf-cpp-lite",
 +    ],
