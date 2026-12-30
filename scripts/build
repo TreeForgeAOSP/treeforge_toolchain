@@ -25,7 +25,7 @@ fail() {
 usage() {
     cat <<'EOF'
 Usage:
-  ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (catalog only, no source patches)
+  ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (isolated runtime patches; platform-only host probes)
   ./scripts/build host
   ./scripts/build runtime
   ./scripts/build host <module>
