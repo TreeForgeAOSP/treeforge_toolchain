@@ -10,7 +10,7 @@ def need(ok, message):
         raise RuntimeError(message)
 
 
-def verify_project(root, sources, project, revision, upstream, reference, fetch):
+def verify_project(root, sources, project, revision, upstream, reference, fetch, *, filesystem_recipe=None):
     if not project or Path(project).is_absolute() or any(
             part in ("", ".", "..") for part in project.split("/")):
         raise ValueError("invalid project path")
@@ -68,7 +68,7 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch)
                  "unsupported reference entry: " + os.fsdecode(rel))
             expected[os.fsdecode(rel)] = (mode, oid)
         need(expected, "empty AOSP reference tree")
-        return tree, expected
+        return tree, expected, read
 
     # Legacy Device Toolchain left sibling Blueprint packages inside these
     # projects. They are not part of the pinned Git tree. Permit only the
@@ -180,6 +180,19 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch)
                         print("REFERENCE_REVIEWED_OVERLAY=libcrypto_static_visibility PROJECT=" + project)
                         seen.add(rel)
                         continue
+            if (filesystem_recipe is not None and project == "external/e2fsprogs"
+                    and rel in ("debugfs/xattrs.c", "e2fsck/pass1.c")
+                    and mode == expected[rel][0] == b"100644" and blob != expected[rel][1]):
+                upstream_bytes = read_blob("cat-file", "blob", expected[rel][1].decode("ascii"))
+                rendered = filesystem_recipe(rel, upstream_bytes)
+                if rendered != upstream_bytes and rendered == data:
+                    stages[project + "/" + rel] = {
+                        "upstream_blob": expected[rel][1].decode("ascii"),
+                        "actual_sha256": hashlib.sha256(data).hexdigest(),
+                    }
+                    print("REFERENCE_REVIEWED_OVERLAY=filesystem_recipe FILE=" + rel)
+                    seen.add(rel)
+                    continue
             if (mode, blob) != expected[rel]:
                 reason = "MODE" if mode != expected[rel][0] else "CONTENT"
                 raise SystemExit("REFERENCE_" + reason + "_DIFFERS: " + project + "/" + rel)
@@ -191,5 +204,5 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch)
         print("REFERENCE_REVIEWED_STAGES=" + str(len(stages)))
         return stages
 
-    tree, expected = reference_tree()
+    tree, expected, read_blob = reference_tree()
     return tree, len(expected), source_guard(expected)
