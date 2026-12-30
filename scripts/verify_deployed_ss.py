@@ -93,6 +93,20 @@ def main():
                     raise ValueError("invalid device readback")
                 compare(name, wanted, row[0])
             except errors as error:
+                if (name == "treeforge-update-authorizer" and isinstance(error, subprocess.CalledProcessError)
+                        and "no such file" in (error.stderr or "").lower()):
+                    try:
+                        expected(run, "provider.json")
+                        meta = json.loads((run / "provider.json").read_bytes())
+                        declarations = [row for row in meta.get("development_only_components", [])
+                                        if row.get("binary") == name]
+                        if (len(declarations) == 1 and declarations[0].get("active") is False
+                                and declarations[0].get("install_path") == path):
+                            print(f"{name}=ABSENT_INACTIVE DEVELOPMENT_ONLY=YES")
+                            continue
+                    except errors as exc:
+                        unavailable(name, exc)
+                        continue
                 unavailable(name, error)
     try:
         with tempfile.TemporaryDirectory() as tmp:

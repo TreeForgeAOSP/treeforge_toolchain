@@ -174,7 +174,7 @@ def host_probe(root, ss, name, results):
             stage(root, ss / "sources", work, "vabc", {name})
             cpp = work / "libsnapshot_cow/inspect_cow.cpp"
             pins = snapshot(work)
-            print("SS_HOST_COW=SOURCE_PROBE ONLY_STATIC_LINK_CONTRACT_UNVERIFIED=YES", flush=True)
+            print("SS_HOST_COW=SOURCE_PROBE STATIC_LINK_REQUIRED=YES", flush=True)
             probe(ss, "host", [name], results, cpp)
             if snapshot(work) != pins:
                 raise ValueError("host stage drift")
@@ -229,6 +229,18 @@ def probe(ss, kind, names, results, host_source=None):
                     print(f"SS_TARGET={key} PYTHON=PASS SHA256={hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
                     continue
                 digest = inspect(path, 62 if host else 183)
+                if host and name == "inspect_cow.treeforge":
+                    report = subprocess.run(["readelf", "-W", "-l", "-d", str(path)],
+                                            env={**os.environ, "LC_ALL": "C"},
+                                            capture_output=True, text=True)
+                    if report.returncode or "Program Headers:" not in report.stdout:
+                        raise ValueError("cannot inspect host program headers")
+                    dynamic = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", report.stdout)
+                    interp = bool(re.search(r"(?m)^\s*INTERP\s", report.stdout))
+                    print(f"SS_HOST_COW_ELF=PASS INTERP={interp} NEEDED={','.join(dynamic) or 'none'}", flush=True)
+                    if interp or dynamic:
+                        raise ValueError("custom inspect_cow requires a static executable")
+                    print("SS_HOST_COW_STATIC=PASS", flush=True)
             except (OSError, ValueError) as exc:
                 results[key] = "INVALID_EXPORT"
                 print(f"SS_TARGET={key} INVALID_EXPORT {exc}", flush=True)
