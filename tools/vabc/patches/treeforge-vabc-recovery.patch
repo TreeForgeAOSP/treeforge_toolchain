@@ -116,12 +116,12 @@ index 966696b05b..3fd09064ac 100644
 +        "libext4_utils",
 +        "libfstab",
 +        "libsnapuserd_client",
-+        "libz",
 +    ],
 +    shared_libs: [
 +        "libbase",
 +        "libchrome",
 +        "libcrypto",
++        "libz",
 +    ],
 +
 +    recovery: true,
