@@ -26,6 +26,7 @@ usage() {
     cat <<'EOF'
 Usage:
   ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (isolated probes)
+  ./scripts/build --ss-runtime-check [MODULE ...] (four Recovery closures by default)
   ./scripts/build [--ss] host|runtime [MODULE ...] (default: retained SS development providers)
   ./scripts/build --aosp host|runtime [MODULE] (traditional product build, no SS required)
   ./scripts/build --ss-check [vabc] (default: lpdump and promotion tests; vabc: compare runtime exports)
@@ -161,6 +162,11 @@ update(bp, old_bp, new_bp)
 update(staged, old_src, new_src)
 __TREEFORGE_STAGE_RECOVERY_ADB__
 }
+
+if [[ "${1:-}" == --ss-runtime-check ]]; then
+    shift
+    exec python3 -B "$SCRIPT_DIR/ss_runtime_check.py" "$ROOT" "$@"
+fi
 
 if [[ "${1:-}" == --ss-check ]]; then
     shift
