@@ -102,7 +102,7 @@ def stage(root, sources, work, family, names):
         modules = {"adb_defaults", "adbd_defaults", "libadbd_binary_dependencies"}
         variables = ["tidy_errors"]
         if names - {DIAG}:
-            modules.add("adbd_binary_defaults")
+            modules.update({"adbd_binary_defaults", "host_adbd_supported"})
             modules.update(names - {DIAG})
         if "adbd.treeforge_bootstrap" in names:
             modules.update({"libadbd_core.treeforge_bootstrap", "libadbd_services.treeforge_bootstrap"})
@@ -148,9 +148,13 @@ def custom(root, ss, family, names, results):
                 results["runtime:" + name] = "STAGE_BLOCKED"
             return
         print(f"SS_STAGE=PASS FAMILY={family} FILES={len(pins)}", flush=True)
-        probe(ss, "runtime", sorted(names), results)
+        retry = probe(ss, "runtime", sorted(names), results, restage_on_failure=True)
         if snapshot(work) != pins:
             raise SystemExit("SS staged source drift: " + family)
+    # Remove the shared Blueprint before indexing any single-target retry.
+    if retry:
+        for name in sorted(names):
+            custom(root, ss, family, {name}, results)
 
 
 def host_probe(root, ss, name, results):
@@ -183,7 +187,7 @@ def host_probe(root, ss, name, results):
             print(f"SS_HOST_STAGE_BLOCKED={name} REASON={error}", flush=True)
 
 
-def probe(ss, kind, names, results, host_source=None):
+def probe(ss, kind, names, results, host_source=None, *, restage_on_failure=False):
     host = kind == "host"
     print("SS_BATCH=" + kind + " TARGETS=" + ",".join(names), flush=True)
     with tempfile.TemporaryDirectory(prefix="tf-ss-tools-") as tmp:
@@ -204,6 +208,8 @@ def probe(ss, kind, names, results, host_source=None):
         if rc < 0 or rc in (130, 143):
             raise SystemExit("SS audit interrupted")
         if rc and len(names) > 1:
+            if restage_on_failure:
+                return True
             mid = len(names) // 2
             probe(ss, kind, names[:mid], results)
             probe(ss, kind, names[mid:], results)
