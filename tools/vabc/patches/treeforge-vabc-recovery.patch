@@ -64,11 +64,11 @@ index 966696b05b..3fd09064ac 100644
 +    ],
 +    srcs: [":libsnapshot_sources"],
 +    recovery_available: true,
++    proto: { static: true },
 +
 +    static_libs: [
 +        "libfs_mgr",
 +        "liblp",
-+        "libprotobuf-cpp-lite",
 +        "libsnapshot_cow",
 +    ],
 +

@@ -1,3 +1,13 @@
+--- a/daemon/tradeinmode.cpp
++++ b/daemon/tradeinmode.cpp
+@@ -36,5 +36,7 @@
+ static constexpr int TIM_DISABLED = -1;
+ static constexpr int TIM_UNSET = 0;
++#if defined(__ANDROID__) && !defined(__ANDROID_RECOVERY__)
+ static constexpr int TIM_FOYER = 1;
++#endif
+ static constexpr int TIM_EVALUATION_MODE = 2;
+ 
 --- a/Android.bp
 +++ b/Android.bp
 @@ -631,6 +631,92 @@
