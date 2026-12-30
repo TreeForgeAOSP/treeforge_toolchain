@@ -66,7 +66,7 @@ index 966696b05b..3fd09064ac 100644
 +    recovery_available: true,
 +
 +    static_libs: [
-+        "libfs_mgr_binder",
++        "libfs_mgr",
 +        "liblp",
 +        "libprotobuf-cpp-lite",
 +        "libsnapshot_cow",
@@ -93,8 +93,8 @@ index 966696b05b..3fd09064ac 100644
 +    static_libs: [
 +        "libsnapshot_treeforge_recovery",
 +        "libsnapshot_cow",
++        // Recovery uses local fiemap passthrough, not the gsid Binder proxy.
 +        "libfs_mgr",
-+        "libfs_mgr_binder",
 +        "liblp",
 +        "libprotobuf-cpp-lite",
 +    ],
