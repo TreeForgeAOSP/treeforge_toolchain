@@ -2468,6 +2468,7 @@ Example:
   TREEFORGE_PACKAGE_PROVIDER=treeforge-bootstrap-adbd ./scripts/package
 
 Options:
+  --ss-preview  Verify and stage retained SS inputs under out only; never publish.
   -h, --help    Show this help and perform no packaging.
 
 This command does not build source or publish GitHub releases.
@@ -2478,6 +2479,13 @@ This command does not build source or publish GitHub releases.
 if __name__ == "__main__":
     if sys.argv[1:] in (["-h"], ["--help"]):
         usage()
+    elif sys.argv[1:] == ["--ss-preview"]:
+        sys.dont_write_bytecode = True
+        from ss_package_preview import preview
+        try:
+            preview(ROOT)
+        except (ValueError, KeyError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            die("SS preview blocked: " + str(exc))
     elif len(sys.argv) != 1:
         print(
             "ERROR: unexpected arguments; "
