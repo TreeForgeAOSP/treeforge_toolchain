@@ -157,6 +157,20 @@ def custom(root, ss, family, names, results):
             custom(root, ss, family, {name}, results)
 
 
+def check_static_cow(path):
+    report = subprocess.run(["readelf", "-W", "-l", "-d", str(path)],
+                            env={**os.environ, "LC_ALL": "C"},
+                            capture_output=True, text=True)
+    if report.returncode or "Program Headers:" not in report.stdout:
+        raise ValueError("cannot inspect host program headers")
+    dynamic = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", report.stdout)
+    interp = bool(re.search(r"(?m)^\s*INTERP\s", report.stdout))
+    print(f"SS_HOST_COW_ELF=PASS INTERP={interp} NEEDED={','.join(dynamic) or 'none'}", flush=True)
+    if interp or dynamic:
+        raise ValueError("custom inspect_cow requires a static executable")
+    print("SS_HOST_COW_STATIC=PASS", flush=True)
+
+
 def host_probe(root, ss, name, results):
     if name not in {"adb", "inspect_cow.treeforge"}:
         return probe(ss, "host", [name], results)
@@ -236,17 +250,7 @@ def probe(ss, kind, names, results, host_source=None, *, restage_on_failure=Fals
                     continue
                 digest = inspect(path, 62 if host else 183)
                 if host and name == "inspect_cow.treeforge":
-                    report = subprocess.run(["readelf", "-W", "-l", "-d", str(path)],
-                                            env={**os.environ, "LC_ALL": "C"},
-                                            capture_output=True, text=True)
-                    if report.returncode or "Program Headers:" not in report.stdout:
-                        raise ValueError("cannot inspect host program headers")
-                    dynamic = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", report.stdout)
-                    interp = bool(re.search(r"(?m)^\s*INTERP\s", report.stdout))
-                    print(f"SS_HOST_COW_ELF=PASS INTERP={interp} NEEDED={','.join(dynamic) or 'none'}", flush=True)
-                    if interp or dynamic:
-                        raise ValueError("custom inspect_cow requires a static executable")
-                    print("SS_HOST_COW_STATIC=PASS", flush=True)
+                    check_static_cow(path)
             except (OSError, ValueError) as exc:
                 results[key] = "INVALID_EXPORT"
                 print(f"SS_TARGET={key} INVALID_EXPORT {exc}", flush=True)

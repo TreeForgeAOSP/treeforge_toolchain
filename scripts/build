@@ -27,6 +27,7 @@ usage() {
 Usage:
   ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (isolated probes)
   ./scripts/build --ss host|runtime MODULE ... (retain development providers)
+  ./scripts/build --ss-check (compare lpdump and test isolated provider promotion)
   ./scripts/build --ss-verify host|runtime MODULE ... (verify current providers)
   ./scripts/build host
   ./scripts/build runtime
@@ -159,6 +160,11 @@ update(bp, old_bp, new_bp)
 update(staged, old_src, new_src)
 __TREEFORGE_STAGE_RECOVERY_ADB__
 }
+
+if [[ "${1:-}" == --ss-check ]]; then
+    [[ $# == 1 ]] || fail "--ss-check takes no further arguments"
+    exec python3 -B "$SCRIPT_DIR/ss_check.py" "$ROOT"
+fi
 
 if [[ "${1:-}" == --ss || "${1:-}" == --ss-verify ]]; then
     args=()

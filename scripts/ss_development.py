@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import uuid
 
-from ss_probe import ADB, VABC, NATIVE, BUILD_ONLY, DIAG, inspect, inventory, snapshot, stage
+from ss_probe import ADB, VABC, NATIVE, BUILD_ONLY, DIAG, check_static_cow, inspect, inventory, snapshot, stage
 
 PROFILE = "aosp_tangorpro-bp1a-userdebug"
 PYTHON = {"avbtool", "mkbootimg", "unpack_bootimg"}
@@ -35,7 +35,10 @@ def check_binary(path, kind, name):
     if kind == "host" and name in PYTHON:
         need(path.read_bytes().startswith(b"#!/usr/bin/python3"), "invalid host Python launcher")
         return digest(path)
-    return inspect(path, 62 if kind == "host" else 183)
+    sha = inspect(path, 62 if kind == "host" else 183)
+    if name == COW:
+        check_static_cow(path)
+    return sha
 
 
 def verify(run, kind, name):
@@ -47,6 +50,10 @@ def verify(run, kind, name):
     need(payload.is_dir() and not payload.is_symlink(), "invalid payload")
     files = {str(k): v for k, v in snapshot(payload).items()}
     entry = binary(kind, name)
+    if name == COW:
+        source = record["staged_inputs"].get("libsnapshot_cow/inspect_cow.cpp")
+        need(kind == "host" and isinstance(source, str) and len(source) == 64
+             and record["host_source_sha256"] == source, "missing custom inspector source binding")
     need(record["schema"] == "treeforge.ss.development.v1" and record["backend"] == "ss"
          and record["kind"] == kind and record["module"] == name and record["run"] == run.name
          and record["release_eligible"] is False and record["files"] == files
@@ -63,7 +70,12 @@ def compile_one(root, ss, kind, name, run):
         "--standalone", "--arch", "arm64", "--api", "35", "--export-bin", str(payload)]
     with tempfile.TemporaryDirectory(prefix="tf_ss_provider_", dir=sources) as tmp:
         work = Path(tmp)
-        if kind == "runtime":
+        if kind == "host" and name == COW:
+            stage(root, sources, work, "vabc", {name})
+            cpp = work / "libsnapshot_cow/inspect_cow.cpp"
+            need(cpp.is_file() and not cpp.is_symlink(), "missing staged inspector")
+            flags += ["--host-source", str(cpp)]
+        elif kind == "runtime":
             if name in NATIVE:
                 flags += ["--native-product", PROFILE]
             else:
@@ -84,8 +96,34 @@ def compile_one(root, ss, kind, name, run):
                   staged_inputs={str(k): v for k, v in before.items()},
                   source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
                   launcher_sha256=digest(ss / "ss.sh"))
+    if name == COW:
+        record["host_source_sha256"] = record["staged_inputs"]["libsnapshot_cow/inspect_cow.cpp"]
     (run / "provider.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
     verify(run, kind, name)
+
+
+def retain(root, ss, kind, modules, base, build=compile_one):
+    ready = {}
+    for name in modules:
+        home = base / name
+        runs = home / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        need(runs.resolve() == runs, "linked provider directory")
+        run = runs / uuid.uuid4().hex
+        run.mkdir(mode=0o700)
+        try:
+            build(root, ss, kind, name, run)
+        except BaseException:
+            shutil.rmtree(run)
+            raise
+        ready[name] = run
+    for name, run in ready.items():
+        verify(run, kind, name)
+    for name, run in ready.items():
+        link = run.parent.parent / (".current-" + run.name)
+        link.symlink_to(Path("runs") / run.name)
+        link.replace(link.parent / "current")
+        print(f"SS_DEVELOPMENT_PROVIDER={run} MODULE={name} DEVICE_WRITES=NO")
 
 
 def main():
@@ -98,8 +136,8 @@ def main():
     root = a.root.resolve(strict=True)
     modules = list(dict.fromkeys(a.modules))
     need(set(modules) <= inventory(root)[a.kind], "unknown SS tool")
-    need(not set(modules) & (BUILD_ONLY | {DIAG, "adb", COW}),
-         "aggregate, diagnostic, or custom host target is probe-only; refusing stock substitution")
+    need(not set(modules) & (BUILD_ONLY | {DIAG, "adb"}),
+         "aggregate, diagnostic, or host adb target is probe-only; refusing stock substitution")
     base = root / "out/ss-development" / a.kind
     if a.verify:
         for name in modules:
@@ -113,27 +151,7 @@ def main():
     fd = os.open(ss / "sources", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        ready = {}
-        for name in modules:
-            home = base / name
-            runs = home / "runs"
-            runs.mkdir(parents=True, exist_ok=True)
-            need(runs.resolve() == runs, "linked provider directory")
-            run = runs / uuid.uuid4().hex
-            run.mkdir(mode=0o700)
-            try:
-                compile_one(root, ss, a.kind, name, run)
-            except BaseException:
-                shutil.rmtree(run)
-                raise
-            ready[name] = run
-        for name, run in ready.items():
-            verify(run, a.kind, name)
-        for name, run in ready.items():
-            link = run.parent.parent / (".current-" + run.name)
-            link.symlink_to(Path("runs") / run.name)
-            link.replace(link.parent / "current")
-            print(f"SS_DEVELOPMENT_PROVIDER={run} MODULE={name} DEVICE_WRITES=NO")
+        retain(root, ss, a.kind, modules, base)
     finally:
         os.close(fd)
 
