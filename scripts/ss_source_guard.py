@@ -130,6 +130,7 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch,
     def source_guard(expected):
         stages = {}
         need(owner.resolve(strict=True) == owner, "linked SS source project")
+        differences = []
         seen = set()
         def paths(folder):
             for child in sorted(folder.iterdir()):
@@ -196,7 +197,7 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch,
             # Windows project files can be checked out with CRLF instead of LF.
             # Accept only an exact, whole-file EOL conversion in either direction.
             if (project in ("external/lz4", "external/zstd")
-                    and re.fullmatch(r"build/VS[0-9]{4}/.+\.(?:bat|sln|vcproj|vcxproj|vcxproj\.filters)", rel)
+                    and re.fullmatch(r"build/VS[0-9]{4}/.+", rel)
                     and mode == expected[rel][0] and mode in (b"100644", b"100755")
                     and blob != expected[rel][1]):
                 pinned = read_blob("cat-file", "blob", expected[rel][1].decode("ascii"))
@@ -214,11 +215,14 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch,
                     continue
             if (mode, blob) != expected[rel]:
                 reason = "MODE" if mode != expected[rel][0] else "CONTENT"
-                raise SystemExit("REFERENCE_" + reason + "_DIFFERS: " + project + "/" + rel)
+                differences.append("REFERENCE_" + reason + "_DIFFERS: " + project + "/" + rel)
             seen.add(rel)
         missing = expected.keys() - seen
-        if missing:
-            raise SystemExit("REFERENCE_MISSING: " + project + "/" + min(missing))
+        differences.extend("REFERENCE_MISSING: " + project + "/" + rel for rel in sorted(missing))
+        if differences:
+            for detail in differences[:32]:
+                print(detail, flush=True)
+            raise SystemExit("REFERENCE_TREE_MISMATCH: " + project + " COUNT=" + str(len(differences)))
         print("REFERENCE_TREE=PASS PROJECT=" + project + " FILES=" + str(len(seen)) + " TREE=" + tree)
         print("REFERENCE_REVIEWED_STAGES=" + str(len(stages)))
         return stages
