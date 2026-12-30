@@ -41,7 +41,9 @@ def verify(folder, name, selection):
             need(rel == "bin/linker64" and item["Module"] == "linker"
                  and item["Producer"] == "linker.recovery", "wrong loader")
         else:
-            need(re.fullmatch(r"[A-Za-z0-9_.+-]+\.so", key) and rel == "lib64/" + key, "library path")
+            # HIDL libraries include a version separator, e.g. android.hardware.boot@1.0.so.
+            need(re.fullmatch(r"[A-Za-z0-9_.+@-]+\.so", key) and rel == "lib64/" + key,
+                 f"library path: SONAME={key!r} path={rel!r}")
         if item["Image"] == "toolchain":
             need(key == "libc++.so" and item["Producer"] == "link-bound Android C++ runtime",
                  "unexpected toolchain input")
@@ -104,6 +106,7 @@ def main(root, targets):
                         if selection == "native":
                             flags += ["--native-product", PROFILE]
                         else:
+                            flags += ["--runtime-product", PROFILE]
                             stage(root, sources, work, family, {name})
                         before = snapshot(work)
                         subprocess.run(["sh", "ss.sh", "build", *flags, name], cwd=ss, check=True)
