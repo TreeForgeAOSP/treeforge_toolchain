@@ -197,7 +197,9 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch,
             # Windows project files can be checked out with CRLF instead of LF.
             # Accept only an exact, whole-file EOL conversion in either direction.
             if (project in ("external/lz4", "external/zstd")
-                    and re.fullmatch(r"build/VS[0-9]{4}/.+", rel)
+                    and (re.fullmatch(r"build/VS[0-9]{4}/.+", rel)
+                         or rel.lower().endswith((".cmd", ".bat", ".sln", ".vcproj",
+                                                  ".vcxproj", ".vcxproj.filters", ".rc")))
                     and mode == expected[rel][0] and mode in (b"100644", b"100755")
                     and blob != expected[rel][1]):
                 pinned = read_blob("cat-file", "blob", expected[rel][1].decode("ascii"))
