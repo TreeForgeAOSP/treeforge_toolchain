@@ -42,7 +42,7 @@ index 966696b05b..3fd09064ac 100644
  cc_binary {
      name: "create_snapshot",
      host_supported: true,
-@@ -542,3 +575,62 @@ python_library_host {
+@@ -542,3 +575,84 @@ python_library_host {
          canonical_path_from_root: false,
      },
  }
@@ -82,10 +82,18 @@ index 966696b05b..3fd09064ac 100644
 +    stem: "treeforge-vabc-coordinator",
 +
 +    defaults: [
-+        "libsnapshot_defaults",
++        "fs_mgr_defaults",
 +        "libsnapshot_cow_defaults",
 +    ],
 +
++    // Keep snapshot exports on the library, not the executable.
++    cflags: ["-D_FILE_OFFSET_BITS=64"],
++    local_include_dirs: ["include"],
++    header_libs: [
++        "libfiemap_headers",
++        "libstorage_literals_headers",
++        "libupdate_engine_headers",
++    ],
 +    srcs: [
 +        "treeforge_vabc_coordinator.cpp",
 +    ],
@@ -96,10 +104,24 @@ index 966696b05b..3fd09064ac 100644
 +        // Recovery uses local fiemap passthrough, not the gsid Binder proxy.
 +        "libfs_mgr",
 +        "liblp",
++        "libdm",
++        "update_metadata-protos",
 +        "libprotobuf-cpp-lite",
 +    ],
 +
++    whole_static_libs: [
++        "libbrotli",
++        "libcutils",
++        "libext2_uuid",
++        "libext4_utils",
++        "libfstab",
++        "libsnapuserd_client",
++        "libz",
++    ],
 +    shared_libs: [
++        "libbase",
++        "libchrome",
++        "liblog",
 +        "libcrypto",
 +    ],
 +
