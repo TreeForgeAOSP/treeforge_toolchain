@@ -1,0 +1,18 @@
+TreeForge contributions to the ADB and VABC patches
+SPDX-License-Identifier: Apache-2.0
+
+TreeForge licenses its original contributions in the patch revisions
+listed below under the Apache License, Version 2.0. A copy is included
+in Apache-2.0.txt.
+
+This grant covers only material that TreeForge owns or is authorized
+to license. It does not relicense upstream code, context lines,
+third-party contributions, generated artifacts, or the provider as a
+whole. All applicable upstream licenses, attribution, modification
+notices and source-sharing obligations remain in effect.
+
+Covered patch revisions (SHA-256 and repository-relative path):
+89547180a1506f594c779c1823ac0be1f2cb0a5d6002dcc8cd7fdafdbaa749cb  tools/adb/patches/treeforge-host-adb-identity.patch
+39a47b23f104e91dd243a023f4b6e5395b07446636443e7060c658c9b5187622  tools/adb/patches/treeforge-bootstrap-early-userspace-adbd.patch
+2c46f6dcc36ad2ca8e687807834726353d87627ce3eb891607e70bfec6675cfe  tools/adb/patches/treeforge-recovery-standalone-adbd.patch
+c4169ef997585075e37bcbbe588bec79ff660ccb3ccff7e037a4045d0645774f  tools/vabc/patches/treeforge-vabc-recovery.patch

@@ -2855,9 +2855,14 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                               ("YES" if item["tracked_sha256"] == digest else "NO"), "CANDIDATE_MATCH=YES")
                     items.append(item)
                 need(sum(i["primary"] for i in items) == 1, "missing primary patch")
+                from ss_candidate_policy import patch_terms
+                for leaf in ("Apache-2.0.txt", "TreeForge-patches.txt"):
+                    put(ROOT / "tools" / leaf, package / "legal/treeforge" / leaf)
+                terms = patch_terms(package, items)
+                print(f"SS_PATCH_TERMS={name} ORIGINAL=Apache-2.0 PATCHES={len(items)} UPSTREAM=RETAINED")
                 patch_review = dict(source_commit=revision, recipe_order=items,
                                     staged_blueprint=owner["staged_inputs"]["Android.bp"],
-                                    license_review_required=True, policy_clearance=False)
+                                    original_contributions=terms, policy_clearance=False)
                 json_write(package / "ss/patch-review.json", patch_review)
             legal = json.loads((package / "legal/LEGAL-SOURCES.json").read_bytes())
             need(legal["upstream_legal_files"] > 0, "no upstream legal files")
@@ -2876,7 +2881,7 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             review = consumer_review(p, contract, actual, info, package)
             if patch_review:
                 review["patch_review_sha256"] = sha256_file(package / "ss/patch-review.json")
-                review["blockers"].append("treeforge_patch_license_review")
+                review["original_contributions"] = patch_review["original_contributions"]
             if (package / "ss/runtime.json").is_file():
                 loader = "rootfs/system/bin/linker64"
                 need(loader in actual, "Recovery interpreter missing")

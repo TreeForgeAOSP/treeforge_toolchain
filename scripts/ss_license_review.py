@@ -216,7 +216,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                  "staged owner manifest mismatch")
             staged = dict(source_commit=meta["source_commit"], provider_sha256=sha(raw_provider),
                           blueprint_sha256=meta["staged_inputs"]["Android.bp"],
-                          target=target, patch_license_review_required=True)
+                          target=target, requires_packaged_patch_terms=True)
         input_review = []
         ownership = Counter()
         uncovered = set()

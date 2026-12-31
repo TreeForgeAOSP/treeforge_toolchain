@@ -50,6 +50,24 @@ def deployment(name, roots, actual, legacy, owners):
                 previous_paths=prior, roots=roots, installation_authorized=False)
 
 
+def patch_terms(package, items):
+    legal = package / "legal/treeforge"
+    license_bytes = (legal / "Apache-2.0.txt").read_bytes()
+    scope = (legal / "TreeForge-patches.txt").read_bytes()
+    need(sha(license_bytes) == "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+         "Apache-2.0 text changed")
+    lines = scope.decode("utf-8").splitlines()
+    need("SPDX-License-Identifier: Apache-2.0" in lines and items, "missing contribution scope")
+    for item in items:
+        rel = item["source"]
+        need(lines.count(item["sha256"] + "  " + rel) == 1,
+             "patch revision needs explicit license review: " + rel)
+        patch = package / "ss/staging-patches" / rel.split("/")[-1]
+        need(sha(patch.read_bytes()) == item["sha256"], "staged patch license mismatch")
+    return dict(spdx="Apache-2.0", scope="TreeForge original contributions only",
+                license_sha256=sha(license_bytes), scope_sha256=sha(scope))
+
+
 def assess(work, package, name, digest, contract, patch_digest):
     raw = (work / "license-review" / (name + ".json")).read_bytes()
     need(sha(raw) == digest, "candidate license input drift")
@@ -83,6 +101,14 @@ def assess(work, package, name, digest, contract, patch_digest):
             row["files"][rel] = dict(status=f["status"], sha256=f.get("sha256"))
     need(set(notices) == set(doc["notice_objects"]) and notices, "orphaned or absent notices")
     chunks = [b"SS candidate notice inventory - review only; not cleared for distribution.\n"]
+    terms = None
+    if patch_digest:
+        patch_raw = (package / "ss/patch-review.json").read_bytes()
+        need(sha(patch_raw) == patch_digest, "candidate patch review drift")
+        patch = json.loads(patch_raw)
+        terms = patch_terms(package, patch["recipe_order"])
+        need(terms == patch["original_contributions"], "patch contribution terms drift")
+        chunks.extend([b"\n", (package / "legal/treeforge/TreeForge-patches.txt").read_bytes(), b"\n"])
     for key, sources in sorted(notices.items()):
         need(re.fullmatch("[a-f0-9]{64}", key), "invalid notice key")
         path = work / "license-review/notices" / key
@@ -107,7 +133,12 @@ def assess(work, package, name, digest, contract, patch_digest):
                     effective.update(next(iter(conditions[kind])))
                 else:
                     unknown.append(dict(row, reason="missing or ambiguous condition", license_kind=kind))
-            if not extra["verified_upstream"] or extra["kind"] in ("project_license_only", "treeforge_stage"):
+            if extra["kind"] == "treeforge_stage":
+                owner = extra["staged_owner"]
+                need(terms and owner and owner["source_commit"] == patch["source_commit"]
+                     and owner["blueprint_sha256"] == patch["staged_blueprint"],
+                     "unbound staged contribution terms")
+            if not extra["verified_upstream"] or extra["kind"] == "project_license_only":
                 unknown.append(dict(row, reason=extra["kind"]))
         elif not m["licenses"] or not effective:
             unknown.append(dict(row, reason="no usable declaration"))
@@ -119,7 +150,7 @@ def assess(work, package, name, digest, contract, patch_digest):
     evidence = dict(schema="treeforge.ss.policy-inventory.v1", provider=name,
         scope="Recovery runtime only; possible static inputs, not proof of linked object inclusion",
         license_inputs_sha256=digest, manifest_sha256=doc["manifest_sha256"],
-        contract_sha256=contract, patch_review_sha256=patch_digest,
+        contract_sha256=contract, patch_review_sha256=patch_digest, original_contributions=terms,
         notice_sha256=sha(notice.read_bytes()), notices=dict(notices), projects=projects,
         potential_obligations=share, manual_review=unknown, gaps=doc["gap_counts"],
         unresolved_inputs=doc["unresolved_inputs"], checkshare="not_run",
