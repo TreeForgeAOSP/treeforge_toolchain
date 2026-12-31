@@ -8,6 +8,7 @@ import re
 import subprocess
 
 from ss_development import need
+from ss_source_guard import reviewed_boringssl_visibility
 
 
 def sha(data):
@@ -68,6 +69,14 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
                         blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
                         record["status"] = ("pinned_blob" if result.stdout.strip() == blob.encode()
                                             else "modified_from_pin")
+                        if (record["status"] == "modified_from_pin" and
+                                rel == "external/boringssl/Android.bp" and
+                                path.stat().st_mode & 0o111 == 0):
+                            pinned = result.stdout.strip()
+                            overlay = reviewed_boringssl_visibility(data, pinned)
+                            if overlay:
+                                record.update(status="reviewed_visibility_overlay",
+                                              upstream_blob=pinned.decode("ascii"), overlay=overlay)
                     else:
                         record["status"] = "reference_path_unavailable"
             cached[rel] = record, data
@@ -126,7 +135,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
                         references[rel] = record
                         if notice and record.get("sha256"):
                             notices.add(record["sha256"])
-                        if record["status"] != "pinned_blob":
+                        if record["status"] not in ("pinned_blob", "reviewed_visibility_overlay"):
                             gaps.append("input: " + record["status"])
                         return record
 

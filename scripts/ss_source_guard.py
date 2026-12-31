@@ -10,6 +10,28 @@ def need(ok, message):
         raise RuntimeError(message)
 
 
+def reviewed_boringssl_visibility(data, pinned_blob):
+    # Imported development trees can retain this exact libcrypto_static
+    # visibility extension. Never edit SS or relax the upstream blob pin.
+    anchor = b'        "//system/core/fs_mgr/libsnapshot",\n'
+    extension = (
+        b'        "//system/extras/partition_tools/treeforge_device_raw_update_verify",\n'
+        b'        "//system/extras/verity/fec/treeforge_device_tools",\n'
+        b'        "//external/avb/treeforge_device_tools",\n'
+        b'        "//external/treeforge_rootd",\n'
+        b'        "//system/extras/partition_tools/treeforge_device_lplayout",\n'
+    )
+    if data.count(anchor + extension) == 1:
+        original = data.replace(anchor + extension, anchor, 1)
+        original_id = hashlib.sha1(b"blob %d\0" % len(original) + original).hexdigest().encode()
+        if original_id == pinned_blob:
+            return {
+                "libcrypto_static_visibility_sha256": hashlib.sha256(extension).hexdigest(),
+                "actual_sha256": hashlib.sha256(data).hexdigest(),
+            }
+    return None
+
+
 def verify_project(root, sources, project, revision, upstream, reference, fetch, *, filesystem_recipe=None):
     if not project or Path(project).is_absolute() or any(
             part in ("", ".", "..") for part in project.split("/")):
@@ -160,27 +182,12 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch,
             blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest().encode()
             if (project == "external/boringssl" and rel == "Android.bp"
                     and mode == expected[rel][0] == b"100644" and blob != expected[rel][1]):
-                # Imported development trees can retain this exact libcrypto_static
-                # visibility extension. Never edit SS or relax the upstream blob pin.
-                anchor = b'        "//system/core/fs_mgr/libsnapshot",\n'
-                extension = (
-                    b'        "//system/extras/partition_tools/treeforge_device_raw_update_verify",\n'
-                    b'        "//system/extras/verity/fec/treeforge_device_tools",\n'
-                    b'        "//external/avb/treeforge_device_tools",\n'
-                    b'        "//external/treeforge_rootd",\n'
-                    b'        "//system/extras/partition_tools/treeforge_device_lplayout",\n'
-                )
-                if data.count(anchor + extension) == 1:
-                    original = data.replace(anchor + extension, anchor, 1)
-                    original_id = hashlib.sha1(b"blob %d\0" % len(original) + original).hexdigest().encode()
-                    if original_id == expected[rel][1]:
-                        stages["external/boringssl/Android.bp"] = {
-                            "libcrypto_static_visibility_sha256": hashlib.sha256(extension).hexdigest(),
-                            "actual_sha256": hashlib.sha256(data).hexdigest(),
-                        }
-                        print("REFERENCE_REVIEWED_OVERLAY=libcrypto_static_visibility PROJECT=" + project)
-                        seen.add(rel)
-                        continue
+                overlay = reviewed_boringssl_visibility(data, expected[rel][1])
+                if overlay:
+                    stages["external/boringssl/Android.bp"] = overlay
+                    print("REFERENCE_REVIEWED_OVERLAY=libcrypto_static_visibility PROJECT=" + project)
+                    seen.add(rel)
+                    continue
             if (filesystem_recipe is not None and project == "external/e2fsprogs"
                     and rel in ("debugfs/xattrs.c", "e2fsck/pass1.c")
                     and mode == expected[rel][0] == b"100644" and blob != expected[rel][1]):
