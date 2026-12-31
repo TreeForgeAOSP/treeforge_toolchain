@@ -8,6 +8,7 @@ import re
 import subprocess
 
 from ss_development import need
+import ss_special_terms
 from ss_module_owners import AIDL, STAGES, supplement
 from ss_source_guard import reviewed_boringssl_visibility
 
@@ -66,8 +67,9 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
     repositories, missing_projects = {}, {}
 
     def local_reference(project, upstream, revision):
-        if project in repositories:
-            return repositories[project]
+        key = (project, revision)
+        if key in repositories:
+            return repositories[key]
         for name in (project, upstream):
             need(re.fullmatch(r"[A-Za-z0-9_+./-]+", name) and
                  all(p not in ("", ".", "..") for p in name.split("/")), "unsafe project pin")
@@ -87,7 +89,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
             test = subprocess.run(["git", "--git-dir", str(candidate), "cat-file", "-t", revision],
                                   capture_output=True, env=git_env)
             if test.returncode == 0 and test.stdout.strip() == b"commit":
-                repositories[project] = candidate
+                repositories[key] = candidate
                 return candidate
         if fetch_reference:
             need(not tree_cache.exists(), "invalid cached license tree: " + project)
@@ -97,9 +99,9 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
             except (subprocess.SubprocessError, RuntimeError) as exc:
                 print("SS_REFERENCE_FETCH_FAILED=" + project, str(exc), flush=True)
             else:
-                repositories[project] = tree_cache
+                repositories[key] = tree_cache
                 return tree_cache
-        repositories[project] = None
+        repositories[key] = None
         missing_projects[project] = dict(upstream=upstream, revision=revision)
         return None
 
@@ -186,7 +188,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
         if source["status"] != "pinned_blob" or source["project"] != "external/pcre":
             return dict(status="unverified_target", source=source)
         leaf = "src/" + link.name
-        tree = subprocess.check_output(["git", "--git-dir", str(repositories["external/pcre"]),
+        tree = subprocess.check_output(["git", "--git-dir", str(repositories[("external/pcre", source["revision"])]),
                                         "ls-tree", "-z", source["revision"], "--", leaf], env=git_env)
         data = os.fsencode(dest)
         oid = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
@@ -220,6 +222,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
         input_review = []
         captured_aidl = set()
         captured_pcre = False
+        llvm_sources = {}
         ownership = Counter()
         uncovered = set()
         for plan in report["Plans"]:
@@ -231,6 +234,9 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                         if m["Terms"].get("Blueprint") and
                         m["Blueprint"].endswith("/" + m["Terms"]["Blueprint"])}
             need(len(prefixes) <= 1, "mixed platform aliases")
+            if prefixes and any(m["Name"] == "llvmlibc" for m in plan["Modules"]):
+                llvm_sources[role] = ss_special_terms.llvm(
+                    plan, next(iter(prefixes)), document, references, platform)
             for flag, choice in choices[role].items():
                 need(isinstance(choice["Value"], str) and isinstance(choice["Source"], str),
                      "malformed release selection")
@@ -359,6 +365,14 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
              "missing SS input receipts for " + provider + "; run ./scripts/build --ss-runtime-evidence")
         input_counts = Counter(x["status"] for x in input_review)
         print("SS_INPUT_REVIEW=" + provider, json.dumps(dict(input_counts), sort_keys=True))
+        generator = None
+        if captured_aidl:
+            generator = ss_special_terms.aidl(input_review, upstream, local_reference, platform,
+                                              git_env, references, notices, out)
+            print("SS_AIDL_TERMS=" + provider, "STATUS=" + generator["status"])
+        for lane, evidence in llvm_sources.items():
+            print("SS_LLVM_TERMS=" + provider, "ROLE=" + lane, "SOURCES=" + str(len(evidence["observed"])),
+                  "VERIFIED=" + str(len(evidence["verified"])), "COMPLETE=" + str(evidence["complete"]))
         special = {}
         for item in runtime_inputs[provider]["Artifacts"]:
             if item["Image"] == "toolchain":
@@ -420,7 +434,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                      evidence_sha256=summary["sha256"], manifest_sha256=report["ManifestSHA256"],
                      limitations=report["Limitations"], release_selections=choices, modules=inventory,
                      supplemental_counts=dict(ownership), missing_upstream_owners=sorted(uncovered),
-                     input_review=input_review,
+                     input_review=input_review, llvm_sources=llvm_sources, aidl_generator=generator,
                      special_outputs=special, files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
                      outputs_without_action_digest=sorted(set(missing_outputs) | {
                          k for k, v in special.items() if v["kind"] == "link_bound_prebuilt"}),

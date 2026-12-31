@@ -99,6 +99,10 @@ def assess(work, package, name, digest, contract, patch_digest):
             need(row["revision"] == f["revision"] and row["upstream"] == f["upstream"],
                  "conflicting project identity")
             row["files"][rel] = dict(status=f["status"], sha256=f.get("sha256"))
+    generator = doc["aidl_generator"]
+    if generator and generator["status"] == "generator_documents_verified":
+        key = generator["documents"]["NOTICE"]
+        notices[key].append(generator["project"] + "@" + generator["revision"] + "/NOTICE")
     need(set(notices) == set(doc["notice_objects"]) and notices, "orphaned or absent notices")
     chunks = [b"SS candidate notice inventory - review only; not cleared for distribution.\n"]
     terms = None
@@ -118,12 +122,23 @@ def assess(work, package, name, digest, contract, patch_digest):
         chunks.extend([b"\n" + b"=" * 72 + b"\n", ("\n".join(sources) + "\n\n").encode(), body, b"\n"])
     notice = package / "ss/NOTICE.candidate.txt"
     notice.write_bytes(b"".join(chunks))
-    share, unknown = [], []
+    share, unknown, permitted, llvm = [], [], [], []
+    # Report declared relationships, not presumed extraction from static archives.
+    incoming = defaultdict(list)
+    for parent in doc["modules"]:
+        for edge in ("static", "whole_static", "shared", "runtime"):
+            for dep in parent[edge] or []:
+                incoming[parent["role"], dep].append(dict(module=parent["module"], edge=edge))
     for m in doc["modules"]:
         row = dict(module=m["module"], role=m["role"], kind=m["kind"], blueprint=m["blueprint"])
         effective = set()
         if any("Generated AIDL backend" in gap for gap in m["gaps"]):
-            unknown.append(dict(row, reason="AIDL generator licensing separate from interface"))
+            if not generator or generator["status"] != "generator_documents_verified":
+                unknown.append(dict(row, reason="AIDL generator terms not verified"))
+            else:
+                row["generator_spdx"] = generator["spdx"]
+                row["generator_revision"] = generator["revision"]
+                row["output_rights_inferred"] = False
         for lic in m["licenses"]:
             for values in lic["kinds"].values():
                 effective.update(values or [])
@@ -140,12 +155,28 @@ def assess(work, package, name, digest, contract, patch_digest):
                 need(terms and owner and owner["source_commit"] == patch["source_commit"]
                      and owner["blueprint_sha256"] == patch["staged_blueprint"],
                      "unbound staged contribution terms")
-            if not extra["verified_upstream"] or extra["kind"] == "project_license_only":
+            if extra["kind"] == "project_license_only":
+                evidence = doc["llvm_sources"].get(m["role"], {})
+                if (m["module"] == "llvmlibc" and extra["verified_upstream"] and
+                        evidence.get("complete") and any(
+                            f.get("sha256") == "ebcd9bbf783a73d05c53ba4d586b8d5813dcdf3bbec50265860ccc885e606f47"
+                            for f in extra["notices"])):
+                    llvm.append(dict(row, spdx=evidence["spdx"], sources=evidence["verified"]))
+                else:
+                    unknown.append(dict(row, reason="project license lacks matching source evidence"))
+            elif not extra["verified_upstream"]:
                 unknown.append(dict(row, reason=extra["kind"]))
         elif not m["licenses"] or not effective:
             unknown.append(dict(row, reason="no usable declaration"))
-        if effective - {"notice", "unencumbered"}:
-            share.append(dict(row, conditions=sorted(effective)))
+        if effective - {"notice", "unencumbered", "permissive"}:
+            declaration = files.get(m["blueprint"], {})
+            project = declaration.get("project")
+            share.append(dict(row, conditions=sorted(effective), project=project,
+                              revision=declaration.get("revision"),
+                              declared_users=incoming[m["role"], m["module"]],
+                              linked_objects_verified=False))
+        elif "permissive" in effective:
+            permitted.append(dict(row, conditions=sorted(effective)))
     if patch_digest:
         need(sha((package / "ss/patch-review.json").read_bytes()) == patch_digest,
              "candidate patch review drift")
@@ -155,10 +186,15 @@ def assess(work, package, name, digest, contract, patch_digest):
         contract_sha256=contract, patch_review_sha256=patch_digest, original_contributions=terms,
         notice_sha256=sha(notice.read_bytes()), notices=dict(notices), projects=projects,
         potential_obligations=share, manual_review=unknown, gaps=doc["gap_counts"],
+        llvm_source_terms=llvm, aidl_generator=generator, permissive_conditions=permitted,
+        generated_output_review_required=bool(generator),
         unresolved_inputs=doc["unresolved_inputs"], checkshare="not_run",
         policy_clearance=False, release_eligible=False)
     result = write(package / "ss/policy-inventory.json", evidence)
+    print("SS_SHARE_REVIEW=" + name, "MODULES=" + ",".join(sorted({x["module"] for x in share})),
+          "PERMISSIVE_ONLY=" + str(len(permitted)))
     print(f"SS_POLICY_INVENTORY={name} PROJECTS={len(projects)} NOTICES={len(notices)} "
           f"REVIEW_CONDITIONS={len(share)} MANUAL={len(unknown)} CLEARANCE=NO")
     return dict(sha256=result, notice_sha256=evidence["notice_sha256"],
-                project_count=len(projects), possible_obligations=len(share), manual=len(unknown))
+                project_count=len(projects), possible_obligations=len(share), manual=len(unknown),
+                generated_output_review_required=bool(generator))
