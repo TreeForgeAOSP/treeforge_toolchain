@@ -23,7 +23,35 @@ def write(path, doc):
     return sha(data)
 
 
-def audit(root, ss, work, pins, diagnostics, runtime_inputs):
+def fetch_tree(target, upstream, revision, env):
+    """Fetch commit and trees only, separate from full source-guard repositories."""
+    import tempfile
+    url = "https://android.googlesource.com/" + upstream
+    # Git otherwise silently downloads all blobs on a server without filtering.
+    probe = subprocess.run(["git", "-c", "protocol.version=2", "ls-remote", url, "HEAD"],
+                           env=dict(env, GIT_TRACE_PACKET="1"), capture_output=True,
+                           timeout=60, check=True)
+    if not any(b"fetch=" in line and b"filter" in line.split(b"fetch=", 1)[1].split() for line in probe.stderr.splitlines()):
+        raise RuntimeError("remote did not advertise filtered fetch")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        repo = Path(tmp) / "tree.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(repo)], env=env, check=True)
+        git = ["git", "--git-dir", str(repo)]
+        subprocess.run([*git, "-c", "protocol.version=2", "-c", "fetch.fsckObjects=true",
+                        "-c", "remote.origin.url=" + url, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
+                        "--no-recurse-submodules", "origin", revision + ":refs/treeforge/pin"],
+                       env=env, check=True, timeout=300)
+        def read(*args):
+            return subprocess.check_output([*git, *args], env=env).strip()
+        need(read("rev-parse", "--verify", "refs/treeforge/pin") == revision.encode()
+             and read("cat-file", "-t", revision) == b"commit"
+             and read("cat-file", "-t", revision + "^{tree}") == b"tree",
+             "fetched tree does not match locked commit")
+        repo.rename(target)
+
+
+def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=False):
     platform = ss / "sources/aosp"
     need(platform.resolve(strict=True) == platform, "linked platform sources")
     out = work / "license-review"
@@ -44,7 +72,9 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
                  all(p not in ("", ".", "..") for p in name.split("/")), "unsafe project pin")
         cache = root / "out/reference-git" / (project + ".git")
         need(cache.resolve() == cache, "linked reference cache")
-        candidates = [cache]
+        tree_cache = root / "out/ss-license-trees" / project / (revision + ".git")
+        need(tree_cache.resolve() == tree_cache, "linked license cache")
+        candidates = [cache, tree_cache]
         for tree in (platform, checkout):
             candidates.extend((tree / project / ".git",
                                tree / ".repo/projects" / (project + ".git"),
@@ -58,6 +88,16 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
             if test.returncode == 0 and test.stdout.strip() == b"commit":
                 repositories[project] = candidate
                 return candidate
+        if fetch_reference:
+            need(not tree_cache.exists(), "invalid cached license tree: " + project)
+            print("SS_REFERENCE_FETCH=" + project, "REVISION=" + revision, flush=True)
+            try:
+                fetch_tree(tree_cache, upstream, revision, git_env)
+            except (subprocess.SubprocessError, RuntimeError) as exc:
+                print("SS_REFERENCE_FETCH_FAILED=" + project, str(exc), flush=True)
+            else:
+                repositories[project] = tree_cache
+                return tree_cache
         repositories[project] = None
         missing_projects[project] = dict(upstream=upstream, revision=revision)
         return None
@@ -91,17 +131,22 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
                 record.update(revision=revision, upstream=pin["name"], status="no_local_reference")
                 repo = local_reference(project, pin["name"], revision)
                 if repo is not None:
-                    spec = revision + ":" + Path(rel).relative_to(project).as_posix()
-                    result = subprocess.run(["git", "--git-dir", str(repo), "rev-parse", "--verify", spec],
-                                            capture_output=True, env=git_env)
-                    if result.returncode == 0:
+                    # Compare blob IDs from the pinned tree, without downloading blobs.
+                    leaf = Path(rel).relative_to(project).as_posix()
+                    result = subprocess.run(["git", "--git-dir", str(repo), "--literal-pathspecs",
+                                             "ls-tree", "-z", "--full-tree", revision, "--", leaf],
+                                            capture_output=True, env=git_env, check=True)
+                    meta, _, found = result.stdout.partition(b"\t")
+                    fields = meta.split()
+                    if (found == os.fsencode(leaf) + b"\0" and len(fields) == 3 and
+                            fields[0] in (b"100644", b"100755") and fields[1] == b"blob"):
+                        pinned = fields[2]
                         blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-                        record["status"] = ("pinned_blob" if result.stdout.strip() == blob.encode()
+                        record["status"] = ("pinned_blob" if pinned == blob.encode()
                                             else "modified_from_pin")
                         if (record["status"] == "modified_from_pin" and
                                 rel == "external/boringssl/Android.bp" and
                                 path.stat().st_mode & 0o111 == 0):
-                            pinned = result.stdout.strip()
                             overlay = reviewed_boringssl_visibility(data, pinned)
                             if overlay:
                                 record.update(status="reviewed_visibility_overlay",
@@ -208,7 +253,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
                       ("MATCH" if source.get("sha256") else "UNAVAILABLE"), "PIN=" + source["status"])
                 if source["status"] != "pinned_blob":
                     reasons["prebuilt: " + source["status"]] += 1
-                missing_outputs.append(item["Path"])
+                    missing_outputs.append(item["Path"])
                 continue
             lane = report["Plans"][0 if item["Path"] == "bin/linker64" else 1]
             matched = (lane.get("OutputSHA256") or {}).get(item["BuildOutput"])
@@ -231,7 +276,9 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
                      evidence_sha256=summary["sha256"], manifest_sha256=report["ManifestSHA256"],
                      limitations=report["Limitations"], release_selections=choices, modules=inventory,
                      special_outputs=special, files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
-                     outputs_without_action_digest=missing_outputs, gap_counts=dict(reasons),
+                     outputs_without_action_digest=sorted(set(missing_outputs) | {
+                         k for k, v in special.items() if v["kind"] == "link_bound_prebuilt"}),
+                     unbound_outputs=missing_outputs, gap_counts=dict(reasons),
                      release_eligible=False, policy_clearance=False)
         digest = write(out / (provider + ".json"), proof)
         results[provider] = dict(sha256=digest, modules=len(inventory), notices=len(notices),
@@ -251,4 +298,6 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
     write(out / "index.json", dict(providers=results, selection_conflicts=conflicts,
           missing_projects=missing_projects,
           release_eligible=False, policy_clearance=False))
+    need(not fetch_reference or not missing_projects,
+         "pinned references still missing; successful tree fetches cached, retry --fetch-reference")
     return results, conflicts

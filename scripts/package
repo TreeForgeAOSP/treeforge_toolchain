@@ -2457,7 +2457,7 @@ def main() -> int:
     return 0
 
 
-def ss_candidates(work, ss, rows):
+def ss_candidates(work, ss, rows, *, fetch_reference=False):
     """Build review archives only; never sync tracked contracts or replace dist."""
     import tarfile
     from ss_development import need
@@ -2603,7 +2603,8 @@ def ss_candidates(work, ss, rows):
     pins = {x["path"]: x for x in json.loads(lock_path.read_bytes())["projects"]}
 
     from ss_license_review import audit as audit_licenses
-    license_inputs, selection_conflicts = audit_licenses(ROOT, ss, work, pins, diagnostics, runtime_inputs)
+    license_inputs, selection_conflicts = audit_licenses(
+        ROOT, ss, work, pins, diagnostics, runtime_inputs, fetch_reference=fetch_reference)
 
     def runtime_evidence(p, package, contract, actual, review):
         name = p.provider_id
@@ -2911,7 +2912,8 @@ Example:
 
 Options:
   --ss-preview  Verify and stage retained SS inputs under out only; never publish.
-  --ss-candidates  Also assemble and read back isolated candidate archives; no publication.
+  --ss-candidates [--fetch-reference]  Verify isolated candidates; optionally fetch missing
+                                       pinned license trees. No publication.
   -h, --help    Show this help and perform no packaging.
 
 This command does not build source or publish GitHub releases.
@@ -2922,11 +2924,13 @@ This command does not build source or publish GitHub releases.
 if __name__ == "__main__":
     if sys.argv[1:] in (["-h"], ["--help"]):
         usage()
-    elif sys.argv[1:] in (["--ss-preview"], ["--ss-candidates"]):
+    elif sys.argv[1:] in (["--ss-preview"], ["--ss-candidates"], ["--ss-candidates", "--fetch-reference"]):
         sys.dont_write_bytecode = True
         from ss_package_preview import preview
         try:
-            preview(ROOT, assemble=ss_candidates if sys.argv[1] == "--ss-candidates" else None)
+            from functools import partial
+            assemble = partial(ss_candidates, fetch_reference="--fetch-reference" in sys.argv[2:])
+            preview(ROOT, assemble=assemble if sys.argv[1] == "--ss-candidates" else None)
         except (ValueError, KeyError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
             die("SS preview blocked: " + str(exc))
     elif len(sys.argv) != 1:

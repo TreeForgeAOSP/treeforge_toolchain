@@ -82,12 +82,19 @@ parser.add_argument(
 
 parser.add_argument("--ss-candidates", action="store_true",
                     help="Build and verify isolated SS candidate archives; never publish or use dist")
+parser.add_argument("--fetch-reference", action="store_true",
+                    help="With --ss-candidates only, fetch missing pinned Android Git trees")
 args = parser.parse_args()
+if args.fetch_reference and not args.ss_candidates:
+    parser.error("--fetch-reference requires --ss-candidates")
 
 if args.ss_candidates:
     if args.publish or args.repository or args.provider:
         parser.error("--ss-candidates cannot publish, select a repository or filter providers")
-    execute([str(ROOT / "scripts/package"), "--ss-candidates"])
+    command = [str(ROOT / "scripts/package"), "--ss-candidates"]
+    if args.fetch_reference:
+        command.append("--fetch-reference")
+    execute(command)
     print("SS_CANDIDATE_REVIEW=READY PUBLISH=NO RELEASE_ELIGIBLE=NO")
     raise SystemExit(0)
 
