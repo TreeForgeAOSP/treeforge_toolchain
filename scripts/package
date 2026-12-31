@@ -2732,7 +2732,9 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
         # provider-source hashes are not evidence about the new SS build.
         name = p.provider_id
         paths = {e["path"]: e for e in contract.get("executables", [])}
-        if p.kind == "runtime":
+        if p.kind == "google-prebuilt-host-tools":
+            required = set(paths)
+        elif p.kind == "runtime":
             required = {"rootfs/system/bin/" + p.binary_name}
         elif p.kind == "host-image-tools":
             required = {"bin/" + n for n in images}
@@ -2782,9 +2784,10 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
         "aosp-adbd-recovery": "STOCK_RECOVERY_ADBD_NOT_QUALIFIED",
         "debugfs": "PRISTINE_E2FSPROGS_REFERENCE_REQUIRED",
         "resize2fs": "PRISTINE_E2FSPROGS_REFERENCE_REQUIRED",
-        "ext4-tools": "GOOGLE_PREBUILT_CONTRACT",
     }
     from ss_static_candidates import BACKEND as STATIC_BACKEND, PROVIDERS as STATIC_PROVIDERS, stage_static
+    from ss_google_candidate import BACKEND as GOOGLE_BACKEND, stage_google
+    google_inputs = {}
     static_inputs = {}
     bootstrap_busybox = None
     records, excluded, failed = [], [], []
@@ -2794,7 +2797,11 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
         kind = "runtime" if p.kind == "runtime" else "host"
         keys = [(line, kind, n) for n in (images if p.kind == "host-image-tools" else (p.module,))]
         static = p.kind == "static-runtime"
-        if static:
+        google = p.kind == "google-prebuilt-host-tools"
+        if google:
+            need(name == "ext4-tools", "unknown Google provider")
+            keys = []
+        elif static:
             need(name in STATIC_PROVIDERS, "unclassified static provider: " + name)
             keys = []
         elif p.kind not in ("host-single", "host-image-tools", "host-python-source", "runtime") or not all(
@@ -2903,11 +2910,14 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                                     original_contributions=terms, policy_clearance=False)
                 json_write(package / "ss/patch-review.json", patch_review)
             legal = json.loads((package / "legal/LEGAL-SOURCES.json").read_bytes())
-            if static:
-                # These two providers have independently pinned upstream notices,
-                # not Android source projects. Verify them before counting them.
-                source = metadata_root(p) / "manifest.json"
-                contract = json.loads(source.read_bytes())
+            source = metadata_root(p) / "manifest.json"
+            contract = json.loads(source.read_bytes())
+            if google:
+                evidence = stage_google(ROOT, package, contract, legal, put, commit, ANDROID_RELEASE)
+                google_inputs[name] = evidence
+                json_write(package / "legal/LEGAL-SOURCES.json", legal)
+                json_write(package / "ss/google-evidence.json", evidence)
+            elif static:
                 evidence = stage_static(ROOT, p, package, contract, put, commit)
                 static_inputs[name] = evidence
                 for rel, pin in evidence["inputs"].items():
@@ -2921,9 +2931,6 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             need(legal["upstream_legal_files"] > 0, "no upstream legal files")
             for item in legal["records"]:
                 need(sha256_file(package / item["package_path"]) == item["sha256"], "legal digest mismatch")
-            if not static:
-                source = metadata_root(p) / "manifest.json"
-                contract = json.loads(source.read_bytes())
             info = payload_records(payload)
             actual = {r["path"]: r["sha256"] for r in info if "sha256" in r}
             old = {r["path"]: r["sha256"] for k in ("files", "payload_files", "executables", "runtime_files")
@@ -2933,7 +2940,12 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             delta = dict(missing=sorted(old.keys() - actual.keys()), added=sorted(actual.keys() - old.keys()),
                          changed=sorted(k for k in old.keys() & actual.keys() if old[k] != actual[k]))
             review = consumer_review(p, contract, actual, info, package)
-            if static:
+            if google:
+                need(actual == evidence["files"] and not any(delta.values())
+                     and set(review["tracked_evidence"].values()) == {"match"}, "Google consumer drift")
+                review.update(backend=GOOGLE_BACKEND, google_evidence=evidence)
+                review["blockers"].append("review_google_prebuilt_distribution_terms")
+            elif static:
                 need(actual == {evidence["executable"]: evidence["sha256"]}, "static payload drift")
                 review.update(backend=STATIC_BACKEND, static_evidence=evidence)
                 review["blockers"].append("review_static_distribution_terms")
@@ -2962,7 +2974,9 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                           publish_state="CANDIDATE_ONLY", installation_authorized=False)
             rebuild = source_rebuild_record(p, commit, epoch)
             rebuild.pop("release_tag", None)
-            rebuild.update(common, inputs=[evidence] if static else [inputs[k] for k in keys])
+            rebuild.update(common, inputs=[evidence] if static or google else [inputs[k] for k in keys])
+            if google:
+                rebuild.update(build_performed=False, source_projects=sorted(evidence["source_manifest_revisions"]))
             if static:
                 rebuild.update(source_date_epoch=evidence["source_date_epoch"], archive_epoch=epoch)
             json_write(package / "SOURCE-REBUILD.json", rebuild)
@@ -3021,9 +3035,11 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             need(sha256_file(work / "fec-review" / name / "kit.json") == report["fec_source"]["sha256"],
                  "FEC kit drift: " + name)
         need(report["backend"] == record["backend"] and
+             report.get("google_evidence") == google_inputs.get(name) and
              report.get("static_evidence") == static_inputs.get(name), "candidate backend drift")
         reports[name] = dict(blockers=report["blockers"], evidence=report["tracked_evidence"],
                              backend=report["backend"], static_evidence=report.get("static_evidence"),
+                             google_evidence=report.get("google_evidence"),
                              fec_source=report.get("fec_source"),
                              policy_inventory=report.get("policy_inventory"),
                              runtime_contract_sha256=report.get("runtime_contract_sha256"),
