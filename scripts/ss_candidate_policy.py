@@ -122,6 +122,8 @@ def assess(work, package, name, digest, contract, patch_digest):
     for m in doc["modules"]:
         row = dict(module=m["module"], role=m["role"], kind=m["kind"], blueprint=m["blueprint"])
         effective = set()
+        if any("Generated AIDL backend" in gap for gap in m["gaps"]):
+            unknown.append(dict(row, reason="AIDL generator licensing separate from interface"))
         for lic in m["licenses"]:
             for values in lic["kinds"].values():
                 effective.update(values or [])

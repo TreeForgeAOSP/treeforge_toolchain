@@ -218,6 +218,8 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                           blueprint_sha256=meta["staged_inputs"]["Android.bp"],
                           target=target, requires_packaged_patch_terms=True)
         input_review = []
+        captured_aidl = set()
+        captured_pcre = False
         ownership = Counter()
         uncovered = set()
         for plan in report["Plans"]:
@@ -240,11 +242,58 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                 else:
                     choice["source_status"] = "unbound"
                 selections[(role, flag)][choice["Value"]].append(provider)
+            generated = plan.get("GeneratedAIDL") or {}
+            consumed = set()
+            for key, receipt in (plan.get("SourceSymlinks") or {}).items():
+                rel = "external/pcre/src/pcre2_chartables.c"
+                need(prefixes and key == next(iter(prefixes)) + rel and key not in unresolved[role],
+                     "unexpected SS source link: " + key)
+                detail = chartables()
+                need(detail["status"] == "pinned_link_and_target", "unverified PCRE tree entry")
+                target_hash = detail["source"]["sha256"]
+                link_text = os.readlink(platform / rel)
+                need(receipt["LinkText"] == link_text == "pcre2_chartables.c.dist" and
+                     receipt["LinkSHA256"] == sha(os.fsencode(link_text)) and
+                     receipt["Target"] == key + ".dist" and
+                     receipt["TargetSHA256"] == inputs.get(key) == inputs.get(key + ".dist") == target_hash,
+                     "PCRE build receipt differs from pinned link or target")
+                references[rel + ".dist"] = detail["source"]
+                input_review.append(dict(role=role, path=key, status="captured_pcre",
+                                         captured=True, receipt=receipt, link_blob=detail["link_blob"]))
+                captured_pcre = True
             for m in plan["Modules"]:
                 terms = m["Terms"]
                 gaps = list(terms.get("Gaps") or [])
                 bp = terms.get("Blueprint")
                 full = m.get("Blueprint") or ""
+                aidl = generated.get(full)
+                if aidl is not None:
+                    module = m["Name"]
+                    need(target == "fastbootd" and role == "executable" and module in AIDL and
+                         module not in captured_aidl and full not in unresolved[role] and full not in inputs,
+                         "unexpected generated AIDL receipt: " + module)
+                    archive = module + "-archive"
+                    alias = ("ssaidl_android_hardware_boot_V1_ndk_archive" if AIDL[module] == "boot"
+                             else "ssaidl_auto_" + sha(archive.encode()))
+                    need(full == alias + "/Android.bp" and aidl["Archive"] == archive and
+                         aidl["Interface"] == "android.hardware." + AIDL[module] and
+                         bp == "hardware/interfaces/" + AIDL[module] + "/aidl/Android.bp" and
+                         prefixes and aidl["Owner"] == next(iter(prefixes)) + bp and
+                         inputs.get(aidl["Owner"]) == aidl["OwnerSHA256"],
+                         "generated AIDL owner mismatch: " + module)
+                    hashes = [aidl[k] for k in ("OwnerSHA256", "ToolSHA256", "Key", "ArgumentsSHA256")]
+                    for field in ("Inputs", "Outputs"):
+                        need(isinstance(aidl[field], dict) and aidl[field], "empty AIDL " + field)
+                        hashes.extend(aidl[field].values())
+                    need(all(re.fullmatch("[a-f0-9]{64}", x) for x in hashes) and
+                         any(k.startswith("src/") and k.endswith(".cpp") for k in aidl["Outputs"]),
+                         "incomplete AIDL generation evidence")
+                    consumed.add(full)
+                    captured_aidl.add(module)
+                    input_review.append(dict(role=role, path=full, module=module,
+                                             status="captured_aidl", captured=True, receipt=aidl))
+                    # Resolve license inputs relative to the actual interface, not its virtual mount.
+                    full = aidl["Owner"]
                 licenses = []
                 if not bp or not full.endswith("/" + bp):
                     gaps.append("no platform declaration binding")
@@ -261,6 +310,8 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                         return record
 
                     owner = keep(bp)
+                    if aidl is not None:
+                        need(owner["status"] == "pinned_blob", "unverified AIDL interface: " + bp)
                     if terms.get("Revision") and owner.get("revision") != terms["Revision"]:
                         gaps.append("revision differs from lock")
                     for lic in terms.get("Licenses") or []:
@@ -296,6 +347,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                                       supplemental_owner=supplemental,
                                       static=m.get("Static"), whole_static=m.get("WholeStatic"),
                                       shared=m.get("Shared"), runtime=m.get("Runtime"), licenses=licenses, gaps=sorted(set(gaps))))
+            need(consumed == set(generated), "unmatched generated AIDL receipts")
             for entry in unresolved[role]:
                 if any(x["role"] == role and x["path"] == entry for x in input_review):
                     continue
@@ -303,6 +355,8 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                 if prefixes and entry == next(iter(prefixes)) + "external/pcre/src/pcre2_chartables.c":
                     detail = chartables()
                 input_review.append(dict(role=role, path=entry, captured=False, **detail))
+        need(captured_pcre and (target != "fastbootd" or captured_aidl == set(AIDL)),
+             "missing SS input receipts for " + provider + "; run ./scripts/build --ss-runtime-evidence")
         input_counts = Counter(x["status"] for x in input_review)
         print("SS_INPUT_REVIEW=" + provider, json.dumps(dict(input_counts), sort_keys=True))
         special = {}
