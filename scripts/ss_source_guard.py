@@ -32,7 +32,7 @@ def reviewed_boringssl_visibility(data, pinned_blob):
     return None
 
 
-def verify_project(root, sources, project, revision, upstream, reference, fetch, *, filesystem_recipe=None):
+def verify_project(root, sources, project, revision, upstream, reference, fetch, *, filesystem_recipe=None, pristine=None):
     if not project or Path(project).is_absolute() or any(
             part in ("", ".", "..") for part in project.split("/")):
         raise ValueError("invalid project path")
@@ -237,4 +237,30 @@ def verify_project(root, sources, project, revision, upstream, reference, fetch,
         return stages
 
     tree, expected, read_blob = reference_tree()
+    if pristine is not None:
+        # Materialize only the Git owner, never the imported device-tool edits.
+        import tarfile
+        need(project == "external/e2fsprogs" and filesystem_recipe is None and
+             pristine.resolve(strict=True) == pristine and root / "out" in pristine.parents,
+             "invalid filesystem reference destination")
+        sources = pristine
+        owner = sources / "aosp" / project
+        archive = pristine / "e2fsprogs.tar"
+        if not archive.exists():
+            need(not owner.exists() and not archive.is_symlink(), "unexpected reference staging files")
+            owner.mkdir(parents=True)
+            raw = read_blob("archive", "--format=tar", revision)
+            with archive.open("xb") as stream:
+                stream.write(raw)
+            with tarfile.open(archive, "r:") as bundle:
+                members = bundle.getmembers()
+                need(all(m.isdir() or m.isfile() or m.issym() for m in members),
+                     "special entry in e2fsprogs archive")
+                bundle.extractall(owner, members=members, filter="data")
+        need(archive.is_file() and not archive.is_symlink(), "invalid filesystem reference archive")
+        need(owner.resolve(strict=True) == owner, "linked private owner")
+        for path in owner.rglob("*"):
+            if path.is_symlink():
+                need(path.resolve().is_relative_to(owner) and not os.path.isabs(os.readlink(path)),
+                     "external filesystem reference link: " + str(path))
     return tree, len(expected), source_guard(expected)

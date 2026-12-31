@@ -1050,7 +1050,7 @@ def sync_tracked_provider_metadata(
 def copy_metadata(
     provider: Provider,
     package: Path,
-    *, source_root: Path = AOSP_SOURCE,
+    *, source_root: Path = AOSP_SOURCE, pristine_e2fs=None,
 ) -> None:
     source = metadata_root(provider)
 
@@ -1106,13 +1106,13 @@ def copy_metadata(
                 package / "CAPABILITIES.md",
             )
 
-    ensure_legal(provider, package, source_root=source_root)
+    ensure_legal(provider, package, source_root=source_root, pristine_e2fs=pristine_e2fs)
 
 
 def ensure_legal(
     provider: Provider,
     package: Path,
-    *, source_root: Path = AOSP_SOURCE,
+    *, source_root: Path = AOSP_SOURCE, pristine_e2fs=None,
 ) -> None:
     legal = package / "legal"
     legal.mkdir(parents=True, exist_ok=True)
@@ -1135,7 +1135,8 @@ def ensure_legal(
     upstream_count = 0
 
     for project in provider.source_projects:
-        project_root = source_root / project
+        origin = pristine_e2fs if pristine_e2fs is not None and project == "external/e2fsprogs" else source_root
+        project_root = origin / project
 
         if not project_root.is_dir():
             die(
@@ -1177,7 +1178,7 @@ def ensure_legal(
                 {
                     "source_project": project,
                     "source_path": str(
-                        source.relative_to(source_root)
+                        source.relative_to(origin)
                     ),
                     "package_path": str(
                         destination.relative_to(package)
@@ -2835,7 +2836,18 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                              "BusyBox source archive drift")
                         stage_bootstrap_shell(p, payload, [])
                         need(sha256_file(dest / "bin/busybox") == sha256_file(binary), "BusyBox copy drift")
-            copy_metadata(p, package, source_root=ss / "sources/aosp")
+            pristine = None
+            if name in ("debugfs", "resize2fs"):
+                folder = work / "pristine" / name
+                pristine = folder / "aosp"
+                receipt = json.loads((package / "ss" / (name + ".json")).read_bytes())
+                archive_path = package / "ss/e2fsprogs.tar"
+                put(folder / archive_path.name, archive_path)
+                need(sha256_file(archive_path) == receipt["pristine_archive_sha256"]
+                     and receipt["source"] == "external/e2fsprogs" and not receipt["reviewed_stages"],
+                     "e2fsprogs source archive drift")
+                print(f"SS_PRISTINE_ARCHIVE={name} TREE={receipt['source_tree']} SOURCE=VERIFIED")
+            copy_metadata(p, package, source_root=ss / "sources/aosp", pristine_e2fs=pristine)
             patch_review = None
             if name in ("treeforge-adbd", "treeforge-bootstrap-adbd", "treeforge-vabc-coordinator"):
                 from ss_probe import STAGE_PATCHES
@@ -2899,6 +2911,9 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             delta = dict(missing=sorted(old.keys() - actual.keys()), added=sorted(actual.keys() - old.keys()),
                          changed=sorted(k for k in old.keys() & actual.keys() if old[k] != actual[k]))
             review = consumer_review(p, contract, actual, info, package)
+            if pristine is not None:
+                review["pristine_archive_sha256"] = receipt["pristine_archive_sha256"]
+                review["blockers"].append("review_e2fsprogs_distribution_terms")
             if patch_review:
                 review["patch_review_sha256"] = sha256_file(package / "ss/patch-review.json")
                 review["original_contributions"] = patch_review["original_contributions"]

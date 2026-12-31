@@ -36,7 +36,7 @@ usage() {
     cat <<'USAGE'
 Usage:
   ./scripts/build-reference [--ss|--aosp] [--fetch-reference] host|runtime <module>
-  ./scripts/build-reference --ss [--fetch-reference] --candidate-set
+  ./scripts/build-reference --ss [--fetch-reference] --candidate-set|--filesystem-set
 
 SS verifies the owning project's files against the pinned Git tree.
 --fetch-reference permits a shallow fetch of that project only if absent.
@@ -77,11 +77,13 @@ if [[ "$BACKEND" == ss ]]; then
     SS_ROOT="${TREEFORGE_SS_ROOT:-$WORKSPACE/soong_silencer_v2}"
     AOSP="$SS_ROOT/sources/aosp"
 fi
-if [[ "$BACKEND" == ss && "$#" == 1 && "$1" == --candidate-set ]]; then
+if [[ "$BACKEND" == ss && "$#" == 1 && ( "$1" == --candidate-set || "$1" == --filesystem-set ) ]]; then
     opts=(--ss)
     if [[ "$FETCH_REFERENCE" == yes ]]; then opts+=(--fetch-reference); fi
     failed=0
-    for name in adb lpmake fastboot fec fastbootd; do
+    modules=(adb lpmake fastboot fec fastbootd debugfs resize2fs)
+    if [[ "$1" == --filesystem-set ]]; then modules=(debugfs resize2fs); fi
+    for name in "${modules[@]}"; do
         kind=host
         if [[ "$name" == fastbootd ]]; then kind=runtime; fi
         if ! bash "$SCRIPT_DIR/build-reference" "${opts[@]}" "$kind" "$name"; then
@@ -196,11 +198,21 @@ sources = ss / "sources"
 from ss_source_guard import verify_project
 
 def checked_tree():
-    return verify_project(root, sources, project, revision, upstream, reference, fetch)
+    return verify_project(root, sources, project, revision, upstream, reference, fetch, pristine=private)
 
+isolated = kind == "host" and name in ("debugfs", "resize2fs")
+private = scratch = None
 fd = os.open(sources, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
+    if isolated:
+        need(project == "external/e2fsprogs" and shutil.which("bwrap"),
+             "pristine e2fsprogs requires Bubblewrap and the pinned owner")
+        output = root / "out"
+        output.mkdir(exist_ok=True)
+        need(output.resolve() == output, "linked Toolchain output")
+        scratch = tempfile.TemporaryDirectory(dir=output, prefix="ss-e2fs-")
+        private = Path(scratch.name)
     tree, file_count, stages = checked_tree()
     need(name != "com.android.adbd", "APEX reference requires explicit --aosp; no executable substitution")
     home = root / "out/ss-reference" / kind / name
@@ -222,7 +234,20 @@ try:
             exe = payload / name
         if closure:
             flags.append("--runtime-evidence")
-        subprocess.run(["sh", "ss.sh", "build", *flags, name], cwd=ss, check=True)
+        command = ["sh", "ss.sh", "build", *flags, name]
+        if isolated:
+            cache = private / "cache"
+            cache.mkdir()
+            smoke = ss.parent / "soong_silencer_toolchain/.smoke"
+            need(smoke.is_dir() and smoke.resolve() == smoke, "missing pinned toolchain smoke directory")
+            command = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/",
+                       "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                       "--tmpfs", smoke, "--bind", cache, cache, "--bind", run, run,
+                       "--setenv", "XDG_CACHE_HOME", cache, "--setenv", "GOCACHE", cache / "go",
+                       "--ro-bind", private / "aosp" / project, sources / "aosp" / project,
+                       "--chdir", ss, *command]
+            print("SS_PRISTINE_OWNER=" + project + " MODULE=" + name, flush=True)
+        subprocess.run(command, cwd=ss, check=True)
         need(checked_tree() == (tree, file_count, stages), "reference tree changed during build")
         if closure:
             src = payload / "runtime/bin" / name
@@ -245,6 +270,9 @@ try:
                       executable=entry, files=files, run=key,
                       launcher_sha256=hashlib.sha256((ss/"ss.sh").read_bytes()).hexdigest(),
                       release_eligible=False)
+        if isolated:
+            need(not stages, "unmodified e2fsprogs required")
+            record["pristine_archive_sha256"] = hashlib.sha256((private / "e2fsprogs.tar").read_bytes()).hexdigest()
         if closure:
             record["recovery_closure"] = recovery_closure(payload, name)
         (run / "provider.json").write_text(json.dumps(record, sort_keys=True, indent=2)+"\n")
@@ -255,6 +283,8 @@ try:
     print("TREEFORGE_REFERENCE_BUILD=PASS BACKEND=ss MODULE=" + name + " SHA256=" + files[entry])
 finally:
     os.close(fd)
+    if scratch is not None:
+        scratch.cleanup()
 SS_REFERENCE
 fi
 

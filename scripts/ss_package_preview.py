@@ -75,8 +75,16 @@ def collect(root, ss, dest, kind, name, line, pins):
         need(owners.get((kind, name)) == project, "incorrect stock source owner: " + name)
         pin = pins[project]
         need(pin["revision"] == record["revision"], "reference revision mismatch")
+        private = None
+        if project == "external/e2fsprogs":
+            private = dest / "pristine" / name
+            private.mkdir(parents=True)
         actual = verify_project(root, ss / "sources", project, pin["revision"], pin["name"],
-                                os.environ.get("TREEFORGE_AOSP_SOURCE") or str(root.parent / "treeforge/aosp"), "no")
+                                os.environ.get("TREEFORGE_AOSP_SOURCE") or str(root.parent / "treeforge/aosp"),
+                                "no", pristine=private)
+        if private is not None:
+            need(not actual[2] and digest(private / "e2fsprogs.tar") == record.get("pristine_archive_sha256"),
+                 "missing or changed pristine e2fsprogs archive; rebuild --filesystem-set")
         need(actual == (record["source_tree"], record["source_files"], record["reviewed_stages"]),
              "reference source changed")
     need(files(payload) == record["files"] and str(entry) in record["files"], "payload drift")
@@ -133,6 +141,9 @@ def preview(root, *, assemble=None):
                 if assemble is not None or current.is_symlink() or current.exists():
                     targets.append(("reference", kind, module))
             # Never substitute modified development tools for pristine references.
+            pair = [root / "out/ss-reference/host" / n / "current" for n in ("debugfs", "resize2fs")]
+            if assemble is not None and any(p.exists() or p.is_symlink() for p in pair):
+                need(all(p.is_symlink() for p in pair), "incomplete e2fsprogs pair; rebuild --filesystem-set")
             for kind, module in (("runtime", "adbd.recovery"), ("host", "debugfs"), ("host", "resize2fs")):
                 current = root / "out/ss-reference" / kind / module / "current"
                 if current.is_symlink() or current.exists():
