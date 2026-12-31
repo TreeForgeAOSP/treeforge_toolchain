@@ -2650,6 +2650,18 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             print(f"SS_RUNTIME_CONTRACT={name} SELF_CONTAINED=YES LEGACY_MATCH={same}/{len(prior)}")
             policy = assess(work, package, name, review["license_inputs_sha256"],
                             layout_hash, review.get("patch_review_sha256"))
+            from ss_fec_source import package_kit
+            input_path = work / "license-review" / (name + ".json")
+            policy_path = package / "ss/policy-inventory.json"
+            need(sha256_file(input_path) == review["license_inputs_sha256"]
+                 and sha256_file(policy_path) == policy["sha256"], "FEC evidence drift")
+            kit = package_kit(work, package, name, json.loads(input_path.read_bytes()),
+                              json.loads(policy_path.read_bytes())["distribution"], put, write_review)
+            if kit:
+                review["fec_source"] = report["fec_source"] = kit
+                review["blockers"].append("verify_fec_relink_and_distribution_terms")
+                for leaf in ("kit.json", "fec_rebuild.py", "FEC-REBUILD.md"):
+                    put(package / "ss/fec-source" / leaf, work / "fec-review" / name / leaf)
             for leaf in ("runtime-contract.json", "policy-inventory.json", "NOTICE.candidate.txt"):
                 put(package / "ss" / leaf, work / "policy-review" / name / leaf)
             review["policy_inventory"] = report["policy_inventory"] = policy
@@ -2952,12 +2964,20 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                  and sha256_file(policy_dir / "policy-inventory.json") == policy["sha256"]
                  and sha256_file(policy_dir / "NOTICE.candidate.txt") == policy["notice_sha256"],
                  "candidate policy or runtime contract drift: " + name)
+        if report.get("fec_source"):
+            need(sha256_file(work / "fec-review" / name / "kit.json") == report["fec_source"]["sha256"],
+                 "FEC kit drift: " + name)
         reports[name] = dict(blockers=report["blockers"], evidence=report["tracked_evidence"],
+                             fec_source=report.get("fec_source"),
                              policy_inventory=report.get("policy_inventory"),
                              runtime_contract_sha256=report.get("runtime_contract_sha256"),
                              license_inputs=license_inputs.get(name),
                              runtime_evidence_sha256=report.get("runtime_evidence_sha256"),
                              loader=report.get("loader"), archive_sha256=record["sha256"])
+    from ss_fec_source import TARGETS as FEC_TARGETS
+    kits = {n: r["fec_source"] for n, r in reports.items() if r.get("fec_source")}
+    need(set(kits) == FEC_TARGETS and len({k["library_sha256"] for k in kits.values()}) == 1,
+         "Recovery libfec candidate set or shared library differs")
     from ss_distribution import compositions
     profile_path = work / "recovery-composition.json"
     json_write(profile_path, compositions(work, reports))
