@@ -8,7 +8,7 @@ import re
 import subprocess
 
 from ss_development import need
-from ss_module_owners import STAGES, supplement
+from ss_module_owners import AIDL, STAGES, supplement
 from ss_source_guard import reviewed_boringssl_visibility
 
 
@@ -173,6 +173,26 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
              src.stat().st_size <= 32 * 1024 * 1024, "unsafe supplemental source")
         return document(rel, rel, {rel: sha(src.read_bytes())}, notice)
 
+    def chartables():
+        # Compare the link itself to Git without traversing it.
+        rel = "external/pcre/src/pcre2_chartables.c"
+        link = platform / rel
+        if link.parent.resolve() != link.parent or not link.is_symlink():
+            return dict(status="not_expected_link")
+        dest = os.readlink(link)
+        if dest != link.name + ".dist":
+            return dict(status="unexpected_link_target")
+        source = upstream(rel + ".dist", False)
+        if source["status"] != "pinned_blob" or source["project"] != "external/pcre":
+            return dict(status="unverified_target", source=source)
+        leaf = "src/" + link.name
+        tree = subprocess.check_output(["git", "--git-dir", str(repositories["external/pcre"]),
+                                        "ls-tree", "-z", source["revision"], "--", leaf], env=git_env)
+        data = os.fsencode(dest)
+        oid = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        need(tree == f"120000 blob {oid}\t{leaf}\0".encode(), "unexpected PCRE link in pinned tree")
+        return dict(status="pinned_link_and_target", link_blob=oid, source=source)
+
     for provider, (summary, path) in sorted(diagnostics.items()):
         raw = path.read_bytes()
         need(sha(raw) == summary["sha256"], "diagnostic changed: " + provider)
@@ -197,6 +217,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
             staged = dict(source_commit=meta["source_commit"], provider_sha256=sha(raw_provider),
                           blueprint_sha256=meta["staged_inputs"]["Android.bp"],
                           target=target, patch_license_review_required=True)
+        input_review = []
         ownership = Counter()
         uncovered = set()
         for plan in report["Plans"]:
@@ -263,11 +284,27 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                         notices.update(x["sha256"] for x in supplemental["notices"])
                     else:
                         uncovered.add(m["Name"])
+                if (target == "fastbootd" and m["Name"] in AIDL and full in unresolved[role]
+                        and supplemental and supplemental["verified_upstream"]):
+                    alias = ("ssaidl_android_hardware_boot_V1_ndk_archive" if AIDL[m["Name"]] == "boot"
+                             else "ssaidl_auto_" + sha((m["Name"] + "-archive").encode()))
+                    if full == alias + "/Android.bp":
+                        input_review.append(dict(role=role, path=full, module=m["Name"],
+                            status="synthetic_aidl_owner", captured=False))
                 reasons.update(set(gaps))
                 inventory.append(dict(role=role, module=m["Name"], kind=m["Kind"], blueprint=bp,
                                       supplemental_owner=supplemental,
                                       static=m.get("Static"), whole_static=m.get("WholeStatic"),
                                       shared=m.get("Shared"), runtime=m.get("Runtime"), licenses=licenses, gaps=sorted(set(gaps))))
+            for entry in unresolved[role]:
+                if any(x["role"] == role and x["path"] == entry for x in input_review):
+                    continue
+                detail = dict(status="unknown")
+                if prefixes and entry == next(iter(prefixes)) + "external/pcre/src/pcre2_chartables.c":
+                    detail = chartables()
+                input_review.append(dict(role=role, path=entry, captured=False, **detail))
+        input_counts = Counter(x["status"] for x in input_review)
+        print("SS_INPUT_REVIEW=" + provider, json.dumps(dict(input_counts), sort_keys=True))
         special = {}
         for item in runtime_inputs[provider]["Artifacts"]:
             if item["Image"] == "toolchain":
@@ -329,6 +366,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                      evidence_sha256=summary["sha256"], manifest_sha256=report["ManifestSHA256"],
                      limitations=report["Limitations"], release_selections=choices, modules=inventory,
                      supplemental_counts=dict(ownership), missing_upstream_owners=sorted(uncovered),
+                     input_review=input_review,
                      special_outputs=special, files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
                      outputs_without_action_digest=sorted(set(missing_outputs) | {
                          k for k, v in special.items() if v["kind"] == "link_bound_prebuilt"}),
@@ -337,6 +375,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
         digest = write(out / (provider + ".json"), proof)
         results[provider] = dict(sha256=digest, modules=len(inventory), notices=len(notices),
                                  gap_counts=dict(reasons), files_by_status=dict(states), missing_outputs=missing_outputs,
+                                 input_review=dict(input_counts), unresolved_count=sum(map(len, unresolved.values())),
                                  selection_count=sum(map(len, choices.values())))
         print("SS_LICENSE_INPUTS=" + provider, "MODULES=" + str(len(inventory)),
               "NOTICES=" + str(len(notices)), "FILES=" + json.dumps(dict(states), sort_keys=True),

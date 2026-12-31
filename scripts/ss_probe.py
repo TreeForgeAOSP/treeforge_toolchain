@@ -70,6 +70,13 @@ def project_bp(source, required, variables):
     return "\n\n".join(selected) + "\n"
 
 
+STAGE_PATCHES = {
+    "adb": ("treeforge-host-adb-identity", "treeforge-recovery-standalone-adbd",
+            "treeforge-bootstrap-early-userspace-adbd"),
+    "vabc": ("treeforge-vabc-recovery",),
+}
+
+
 def stage(root, sources, work, family, names):
     adb = family == "adb"
     src = sources / "aosp" / ("packages/modules/adb" if adb else "system/core/fs_mgr/libsnapshot")
@@ -79,9 +86,7 @@ def stage(root, sources, work, family, names):
         return [n for n in entries if n.startswith(".") or (Path(folder) / n).is_symlink()
                 or (n == "Android.bp" and Path(folder) != src)]
     shutil.copytree(src, work, dirs_exist_ok=True, ignore=ignore)
-    patches = (["treeforge-host-adb-identity", "treeforge-recovery-standalone-adbd",
-                "treeforge-bootstrap-early-userspace-adbd"] if adb else ["treeforge-vabc-recovery"])
-    for name in patches:
+    for name in STAGE_PATCHES[family]:
         delta = (root / "tools" / family / "patches" / (name + ".patch")).read_bytes()
         for path in re.findall(rb"^(?:---|\+\+\+) (\S+)", delta, re.M):
             if path != b"/dev/null" and not re.fullmatch(rb"[ab]/(?:[A-Za-z0-9_+-][A-Za-z0-9_.+-]*/)*[A-Za-z0-9_+-][A-Za-z0-9_.+-]*", path):

@@ -2616,6 +2616,8 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             report["license_inputs"] = license_inputs[name]
             review["license_inputs_sha256"] = license_inputs[name]["sha256"]
             review["blockers"].append("review_ss_license_inputs")
+            if license_inputs[name]["unresolved_count"]:
+                review["blockers"].append("uncaptured_runtime_inputs")
             if selection_conflicts:
                 review["blockers"].append("release_selection_conflict")
             # Bind each runtime root to its *installed* path, including stem renames.
@@ -2803,6 +2805,49 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                         stage_bootstrap_shell(p, payload, [])
                         need(sha256_file(dest / "bin/busybox") == sha256_file(binary), "BusyBox copy drift")
             copy_metadata(p, package, source_root=ss / "sources/aosp")
+            patch_review = None
+            if name in ("treeforge-adbd", "treeforge-bootstrap-adbd", "treeforge-vabc-coordinator"):
+                from ss_probe import STAGE_PATCHES
+                family = "vabc" if name == "treeforge-vabc-coordinator" else "adb"
+                primary = {"treeforge-adbd": "treeforge-recovery-standalone-adbd",
+                           "treeforge-bootstrap-adbd": "treeforge-bootstrap-early-userspace-adbd",
+                           "treeforge-vabc-coordinator": "treeforge-vabc-recovery"}[name]
+                owner = json.loads((package / "ss" / (p.module + ".json")).read_bytes())
+                revision = owner["source_commit"]
+                need(re.fullmatch("[0-9a-f]{40}", revision), "invalid patch source commit")
+                items = []
+                for patch_name in STAGE_PATCHES[family]:
+                    leaf = patch_name + ".patch"
+                    rel = "tools/" + family + "/patches/" + leaf
+                    src = ROOT / rel
+                    need(src.resolve(strict=True) == src and src.is_file(), "unsafe patch: " + rel)
+                    original = subprocess.check_output(["git", "--no-replace-objects", "show",
+                                                        revision + ":" + rel], cwd=ROOT)
+                    need(src.read_bytes() == original, "patch differs from build commit: " + rel)
+                    dest = package / "ss/staging-patches" / leaf
+                    put(src, dest)
+                    digest = sha256_file(dest)
+                    need(digest == hashlib.sha256(original).hexdigest(), "patch copy drift")
+                    item = dict(source=rel, sha256=digest, primary=patch_name == primary)
+                    if item["primary"]:
+                        tracked = metadata_root(p) / "PATCHES" / leaf
+                        item["tracked_sha256"] = sha256_file(tracked)
+                        # Update only the disposable SS candidate, never tracked providers.
+                        candidate = package / "PATCHES" / leaf
+                        need(candidate.resolve(strict=True) == candidate and candidate.is_file(),
+                             "invalid candidate patch")
+                        if sha256_file(candidate) != digest:
+                            candidate.unlink()
+                            put(dest, candidate)
+                        need(sha256_file(candidate) == digest, "candidate primary patch drift")
+                        print("SS_PRIMARY_PATCH=" + name, "TRACKED_MATCH=" +
+                              ("YES" if item["tracked_sha256"] == digest else "NO"), "CANDIDATE_MATCH=YES")
+                    items.append(item)
+                need(sum(i["primary"] for i in items) == 1, "missing primary patch")
+                patch_review = dict(source_commit=revision, recipe_order=items,
+                                    staged_blueprint=owner["staged_inputs"]["Android.bp"],
+                                    license_review_required=True, policy_clearance=False)
+                json_write(package / "ss/patch-review.json", patch_review)
             legal = json.loads((package / "legal/LEGAL-SOURCES.json").read_bytes())
             need(legal["upstream_legal_files"] > 0, "no upstream legal files")
             for item in legal["records"]:
@@ -2818,6 +2863,9 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             delta = dict(missing=sorted(old.keys() - actual.keys()), added=sorted(actual.keys() - old.keys()),
                          changed=sorted(k for k in old.keys() & actual.keys() if old[k] != actual[k]))
             review = consumer_review(p, contract, actual, info, package)
+            if patch_review:
+                review["patch_review_sha256"] = sha256_file(package / "ss/patch-review.json")
+                review["blockers"].append("treeforge_patch_license_review")
             if (package / "ss/runtime.json").is_file():
                 loader = "rootfs/system/bin/linker64"
                 need(loader in actual, "Recovery interpreter missing")
