@@ -828,33 +828,11 @@ def add_runtime_closure(
 
 
 def find_capex(product_output: Path) -> Path:
-    for name in (
-        "com.android.adbd.capex",
-        "com.android.adbd.apex",
-    ):
-        matches = sorted(
-            (
-                p
-                for p in product_output.rglob(name)
-                if p.is_file()
-            ),
-            key=lambda p: (
-                0
-                if "/target/product/module_arm64/system/apex/"
-                in str(p)
-                else 1,
-                len(str(p)),
-                str(p),
-            ),
-        )
-
-        if matches:
-            return matches[0]
-
-    die(
-        "neither com.android.adbd.capex nor "
-        "com.android.adbd.apex was found"
-    )
+    from adbd_container import select
+    try:
+        return select(ROOT, product_output)
+    except (OSError, ValueError, KeyError) as exc:
+        die("stock adbd CAPEX identity: " + str(exc))
 
 
 def metadata_root(provider: Provider) -> Path | None:
@@ -1595,12 +1573,13 @@ def package_payload(
             )
 
     elif provider.kind == "capex":
+        from adbd_container import CAPEX, compare, pins, LIMIT
         source = find_capex(runtime_root(provider))
-
-        copy_file(
-            source,
-            payload / "apex" / source.name,
-        )
+        destination = payload / "rootfs/system/apex" / CAPEX
+        copy_file(source, destination)
+        if (destination.stat().st_size > LIMIT or
+                not compare(destination.read_bytes(), True, pins(ROOT))["paired"]):
+            die("stock adbd CAPEX changed during staging")
 
         source_files.append(source)
 
@@ -2780,7 +2759,7 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                     release_eligible=False, installation_authorized=False)
 
     exclusions = {
-        "aosp-adbd": "APEX_REQUIRED_NOT_A_PIE",
+        "aosp-adbd": "COMPLETE_SS_CAPEX_EXPORT_AND_VERIFICATION_REQUIRED",
         "aosp-adbd-recovery": "STOCK_RECOVERY_ADBD_NOT_QUALIFIED",
         "debugfs": "PRISTINE_E2FSPROGS_REFERENCE_REQUIRED",
         "resize2fs": "PRISTINE_E2FSPROGS_REFERENCE_REQUIRED",

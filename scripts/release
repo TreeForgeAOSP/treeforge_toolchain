@@ -86,7 +86,25 @@ parser.add_argument("--review-evidence", action="store_true",
                     help="Use one retained FEC pair and its isolated SS AIDL cache; preview only")
 parser.add_argument("--fetch-reference", action="store_true",
                     help="With --ss-candidates only, fetch missing pinned Android Git trees")
+parser.add_argument("--audit-adbd", action="store_true",
+                    help="Inspect local stock adbd CAPEX/APEX pairs only; no builds or publication")
+parser.add_argument("--adbd-input", action="append", default=[], metavar="PATH",
+                    help="Additional local APEX, CAPEX, provider tar.xz or OUT_DIR for --audit-adbd")
 args = parser.parse_args()
+if args.adbd_input and not args.audit_adbd:
+    parser.error("--adbd-input requires --audit-adbd")
+if args.audit_adbd:
+    if (args.publish or args.repository or args.provider or args.ss_candidates
+            or args.review_evidence or args.fetch_reference):
+        parser.error("--audit-adbd is a standalone read-only action")
+    import tarfile
+    import zipfile
+    from adbd_container import audit
+    try:
+        matched = audit(ROOT, args.adbd_input)
+    except (ValueError, OSError, RuntimeError, KeyError, tarfile.TarError, zipfile.BadZipFile) as exc:
+        raise SystemExit("ADBD_AUDIT=BLOCKED " + str(exc))
+    raise SystemExit(0 if matched else 2)
 if args.review_evidence and not args.ss_candidates:
     parser.error("--review-evidence requires --ss-candidates")
 if args.fetch_reference and not args.ss_candidates:

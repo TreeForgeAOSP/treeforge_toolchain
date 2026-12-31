@@ -508,6 +508,21 @@ def verify_consumer_manifest(
                 [],
             ).append(payload_file)
 
+        if provider == "aosp-adbd":
+            from adbd_container import CAPEX, compare, pins, LIMIT
+            import zipfile
+            outer = payload_root / "rootfs/system/apex" / CAPEX
+            if (not outer.is_file() or outer.resolve() != outer or outer.stat().st_size > LIMIT
+                    or [p for group in payload_by_sha.values() for p in group] != [outer]):
+                fail("aosp-adbd: expected exactly the canonical compressed container")
+            try:
+                pair = compare(outer.read_bytes(), True, pins(ROOT))
+            except (ValueError, OSError, RuntimeError, KeyError, zipfile.BadZipFile) as exc:
+                fail("aosp-adbd: invalid CAPEX: " + str(exc))
+            if not pair["paired"] or pair["apex"] != data["files"][0]["sha256"]:
+                fail("aosp-adbd: policy CAPEX or embedded manifest APEX pin mismatch")
+            return
+
         for record in data["files"]:
             expected = record["sha256"]
 
