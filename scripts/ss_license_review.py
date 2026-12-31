@@ -440,7 +440,10 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
             else:
                 need(matched == item["SHA256"], "output drift: " + item["Path"])
         states.update(x["status"] for x in references.values())
+        from ss_component_sources import collect as component_sources
+        components = component_sources(distribution, upstream, platform, work, provider)
         proof = dict(schema="treeforge.ss.license-inputs.v1", provider=provider,
+                     component_sources=components,
                      evidence_sha256=summary["sha256"], manifest_sha256=report["ManifestSHA256"],
                      limitations=report["Limitations"], release_selections=choices, modules=inventory,
                      supplemental_counts=dict(ownership), missing_upstream_owners=sorted(uncovered),

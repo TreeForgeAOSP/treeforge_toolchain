@@ -120,6 +120,8 @@ def assess(work, package, name, digest, contract, patch_digest):
         body = path.read_bytes()
         need(sha(body) == key and body.strip(), "notice missing or changed")
         chunks.extend([b"\n" + b"=" * 72 + b"\n", ("\n".join(sources) + "\n\n").encode(), body, b"\n"])
+    from ss_component_sources import package_sources
+    components = package_sources(work, package, name, doc, chunks)
     notice = package / "ss/NOTICE.candidate.txt"
     notice.write_bytes(b"".join(chunks))
     share, unknown, permitted, llvm = [], [], [], []
@@ -197,6 +199,10 @@ def assess(work, package, name, digest, contract, patch_digest):
                 directly_compiled=len(entry["compiled"]), output_license_inferred=False,
                 status="review_generated_output_terms")
     distribution["aidl_output_review"] = aidl_outputs
+    distribution["component_kit"] = components
+    for iface, group in components["generated"].items():
+        if group["status"] != "bytes_verified":
+            unknown.append(dict(reason="AIDL output bytes not supplied", interface=iface))
     for path in distribution["outstanding"]:
         unknown.append(dict(reason="distribution input needs review", path=path))
     evidence = dict(schema="treeforge.ss.policy-inventory.v1", provider=name, distribution=distribution,
@@ -216,4 +222,7 @@ def assess(work, package, name, digest, contract, patch_digest):
           f"REVIEW_CONDITIONS={len(share)} MANUAL={len(unknown)} CLEARANCE=NO")
     return dict(sha256=result, notice_sha256=evidence["notice_sha256"],
                 project_count=len(projects), possible_obligations=len(share), manual=len(unknown),
+                component_files=len(components["source_files"]),
+                nspr_review=any(p.endswith("/nspr/prtime.cc") for p in components["source_files"]),
+                generated_files=sum(len(g["files"]) for g in components["generated"].values()),
                 generated_output_review_required=bool(generator or aidl_outputs))

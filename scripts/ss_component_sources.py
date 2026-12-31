@@ -1,0 +1,138 @@
+"""Candidate-only component sources and AIDL evidence. No license selection."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+
+from ss_development import need, digest
+from ss_license_review import sha
+
+
+CHROME = "external/libchrome/base/third_party/"
+ZSTD = "external/zstd/lib/dictBuilder/"
+SPECIAL = {
+    ZSTD + "divsufsort.c": (b"Permission is hereby granted", b"*/"),
+    CHROME + "dynamic_annotations/dynamic_annotations.c": (b"Google Inc.", b"*/"),
+    CHROME + "icu/icu_utf.cc": (b"Unicode, Inc.", b"*/"),
+    CHROME + "nspr/prtime.cc": (b"MPL 1.1/GPL 2.0/LGPL 2.1", b"END LICENSE BLOCK ***** */"),
+}
+
+
+def collect(lanes, upstream, platform, work, provider):
+    files = {}
+    dest = work / "component-review" / provider
+
+    def add(rel, expected=None):
+        if rel not in files:
+            row = upstream(rel, False)
+            need(row["status"] == "pinned_blob", "component source not pinned: " + rel)
+            data = (platform / rel).read_bytes()
+            need(sha(data) == row["sha256"], "component input changed: " + rel)
+            path = dest / "source" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            files[rel] = row
+        if expected is not None:
+            need(files[rel]["sha256"] == expected, "component receipt mismatch: " + rel)
+
+    for lane in lanes.values():
+        for project, group in lane["component_terms"].items():
+            add(project + "/Android.bp")
+            for row in group["notices"].values():
+                add(row["path"], row["sha256"])
+            for rel in group["files"]:
+                add(rel, lane["compile_inputs"][rel]["sha256"])
+        for iface, entry in lane["aidl"].items():
+            family = iface.rsplit(".", 1)[-1]
+            add("hardware/interfaces/" + family + "/aidl/Android.bp")
+            for origin in entry["origins"].values():
+                row = origin["source"]
+                add(row["path"], row["sha256"])
+    if "external/zstd/Android.bp" in files:
+        need(ZSTD + "divsufsort.c" in files, "review zstd source selection")
+        add(ZSTD + "divsufsort.h")
+    if "external/libchrome/Android.bp" in files:
+        for folder, stem in (("nspr", "prtime"), ("icu", "icu_utf"),
+                             ("dynamic_annotations", "dynamic_annotations")):
+            prefix = CHROME + folder + "/"
+            need(any(p.startswith(prefix) for p in SPECIAL if p in files), "missing " + folder)
+            for leaf in ("LICENSE", "README.chromium", stem + ".h"):
+                add(prefix + leaf)
+    return files
+
+
+def generated(package, doc):
+    directory = os.environ.get("TREEFORGE_SS_AIDL_CACHE")
+    result = {}
+    for row in doc["input_review"]:
+        if row.get("status") != "captured_aidl":
+            continue
+        receipt = row["receipt"]
+        iface = receipt["Interface"]
+        need(iface not in result and re.fullmatch(r"android\.hardware\.(boot|health|fastboot)", iface),
+             "unexpected AIDL group")
+        entry = result[iface] = dict(key=receipt["Key"], output_rights_inferred=False,
+                                     status="hashes_only", files={})
+        if not directory:
+            continue
+        alias, leaf = row["path"].split("/")
+        need(leaf == "Android.bp" and re.fullmatch(r"ssaidl_[a-zA-Z0-9_]+", alias), "AIDL alias")
+        path = Path(directory) / (alias + ".json")
+        need(path.is_absolute() and path.resolve(strict=True) == path and path.is_file()
+             and 65 < path.stat().st_size <= 64 * 1024 * 1024, "unsafe AIDL cache: " + alias)
+        raw = path.read_bytes()
+        need(raw[:65] == (sha(raw[65:]) + "\n").encode(), "AIDL cache checksum: " + alias)
+        bundle = json.loads(raw[65:])
+        need(bundle["Key"] == receipt["Key"] and set(bundle["Outputs"]) == set(receipt["Outputs"]),
+             "AIDL cache key or output set mismatch: " + alias)
+        for rel, value in bundle["Outputs"].items():
+            need(re.fullmatch(r"(?:src/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.cpp|"
+                              r"include/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.h)", rel), "AIDL output path")
+            data = base64.b64decode(value, validate=True)
+            expected = receipt["Outputs"][rel]
+            need(data and sha(data) == expected, "generated AIDL changed: " + rel)
+            dst = package / "ss/component-review/generated" / iface / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            need(digest(dst) == expected, "generated copy mismatch")
+            entry["files"][rel] = dict(sha256=expected,
+                apache_header=b"Licensed under the Apache License, Version 2.0" in data[:2048])
+        entry.update(status="bytes_verified", cache_sha256=sha(raw))
+    expected = {iface for lane in doc["distribution"].values() for iface in lane["aidl"]}
+    need(set(result) == expected, "missing AIDL interface receipt")
+    return result
+
+
+def package_sources(work, package, name, doc, chunks):
+    records = doc["component_sources"]
+    additions = {}
+    for rel, row in sorted(records.items()):
+        need(row["status"] == "pinned_blob" and rel == row["path"] and not Path(rel).is_absolute()
+             and ".." not in Path(rel).parts, "invalid component record")
+        src = work / "component-review" / name / "source" / rel
+        need(src.resolve(strict=True) == src, "linked component input")
+        data = src.read_bytes()
+        need(sha(data) == row["sha256"], "component evidence drift: " + rel)
+        dst = package / "ss/component-review/source" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+        need(digest(dst) == row["sha256"], "component package drift")
+        if rel in SPECIAL:
+            marker, end = SPECIAL[rel]
+            body = data[:data.index(end) + len(end)]
+            need(marker in body and len(body) <= 16384, "review changed banner: " + rel)
+        elif rel.startswith(CHROME) and rel.endswith("/LICENSE"):
+            body = data
+        else:
+            continue
+        additions[rel] = sha(body)
+        chunks.extend([b"\n" + b"=" * 72 + b"\n", rel.encode() + b"\n\n", body, b"\n"])
+    outputs = generated(package, doc)
+    count = sum(len(entry["files"]) for entry in outputs.values())
+    headers = sum(f["apache_header"] for entry in outputs.values() for f in entry["files"].values())
+    print(f"SS_COMPONENT_KIT={name} FILES={len(records)} EXTRA_NOTICES={len(additions)} "
+          f"AIDL_GROUPS={len(outputs)} GENERATED={count} APACHE_HEADERS={headers}")
+    return dict(source_files=records, extra_notice_sha256=additions, generated=outputs,
+                scope="selected compile units, supporting materials and interface inputs; not a full build tree",
+                nspr_license_selected=False, policy_clearance=False, release_eligible=False)

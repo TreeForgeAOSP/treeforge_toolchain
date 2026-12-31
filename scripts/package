@@ -2667,6 +2667,10 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             for leaf in ("runtime-contract.json", "policy-inventory.json", "NOTICE.candidate.txt"):
                 put(package / "ss" / leaf, work / "policy-review" / name / leaf)
             review["policy_inventory"] = report["policy_inventory"] = policy
+            if policy["nspr_review"]:
+                review["blockers"].append("review_nspr_license_alternatives")
+            if policy["generated_output_review_required"] and not policy["generated_files"]:
+                review["blockers"].append("verify_generated_aidl_bytes")
             if policy["possible_obligations"]:
                 review["blockers"].append("evaluate_source_sharing_conditions")
             if policy["generated_output_review_required"]:
