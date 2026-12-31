@@ -2602,6 +2602,9 @@ def ss_candidates(work, ss, rows):
     lock_path = ROOT / "manifests" / ANDROID_RELEASE / "revisions.json"
     pins = {x["path"]: x for x in json.loads(lock_path.read_bytes())["projects"]}
 
+    from ss_license_review import audit as audit_licenses
+    license_inputs, selection_conflicts = audit_licenses(ROOT, ss, work, pins, diagnostics, runtime_inputs)
+
     def runtime_evidence(p, package, contract, actual, review):
         name = p.provider_id
         doc = runtime_inputs.get(name)
@@ -2609,6 +2612,11 @@ def ss_candidates(work, ss, rows):
                       release_eligible=False, compliance_approved=False,
                       revision_manifest_sha256=sha256_file(lock_path))
         if doc:
+            report["license_inputs"] = license_inputs[name]
+            review["license_inputs_sha256"] = license_inputs[name]["sha256"]
+            review["blockers"].append("review_ss_license_inputs")
+            if selection_conflicts:
+                review["blockers"].append("release_selection_conflict")
             # Bind each runtime root to its *installed* path, including stem renames.
             roots = []
             for item in doc["Artifacts"]:
@@ -2867,11 +2875,18 @@ def ss_candidates(work, ss, rows):
             evidence_path = work / "runtime-evidence" / (name + ".json")
             need(sha256_file(evidence_path) == report["runtime_evidence_sha256"],
                  "runtime evidence drift: " + name)
+        if name in license_inputs:
+            need(sha256_file(work / "license-review" / (name + ".json")) ==
+                 report["license_inputs_sha256"] == license_inputs[name]["sha256"],
+                 "license input review drift: " + name)
         reports[name] = dict(blockers=report["blockers"], evidence=report["tracked_evidence"],
+                             license_inputs=license_inputs.get(name),
                              runtime_evidence_sha256=report.get("runtime_evidence_sha256"),
                              loader=report.get("loader"), archive_sha256=record["sha256"])
     json_write(work / "compliance-review.json", dict(schema="treeforge.ss.compliance-review.v1",
                providers=reports, release_eligible=False, source_commit=commit,
+               license_review_sha256=sha256_file(work / "license-review/index.json"),
+               release_selection_conflicts=selection_conflicts,
                shared_root_conflicts=conflicts, shared_root_approved=False))
     print("SS_COMPLIANCE_REVIEW=" + str(len(reports)) + " RELEASE_ELIGIBLE=NO")
     shutil.rmtree(stage)
