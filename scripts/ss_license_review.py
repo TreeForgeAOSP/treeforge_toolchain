@@ -223,6 +223,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
         captured_aidl = set()
         captured_pcre = False
         llvm_sources = {}
+        distribution = {}
         ownership = Counter()
         uncovered = set()
         for plan in report["Plans"]:
@@ -234,6 +235,10 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                         if m["Terms"].get("Blueprint") and
                         m["Blueprint"].endswith("/" + m["Terms"]["Blueprint"])}
             need(len(prefixes) <= 1, "mixed platform aliases")
+            from ss_distribution import trace
+            need(len(prefixes) == 1, "missing platform alias for distribution review")
+            distribution[role] = trace(plan, next(iter(prefixes)), runtime_inputs[provider]["Artifacts"],
+                                       document, upstream, platform)
             if prefixes and any(m["Name"] == "llvmlibc" for m in plan["Modules"]):
                 llvm_sources[role] = ss_special_terms.llvm(
                     plan, next(iter(prefixes)), document, references, platform)
@@ -435,6 +440,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                      limitations=report["Limitations"], release_selections=choices, modules=inventory,
                      supplemental_counts=dict(ownership), missing_upstream_owners=sorted(uncovered),
                      input_review=input_review, llvm_sources=llvm_sources, aidl_generator=generator,
+                     distribution=distribution,
                      special_outputs=special, files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
                      outputs_without_action_digest=sorted(set(missing_outputs) | {
                          k for k, v in special.items() if v["kind"] == "link_bound_prebuilt"}),

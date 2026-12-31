@@ -2958,7 +2958,11 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                              license_inputs=license_inputs.get(name),
                              runtime_evidence_sha256=report.get("runtime_evidence_sha256"),
                              loader=report.get("loader"), archive_sha256=record["sha256"])
+    from ss_distribution import compositions
+    profile_path = work / "recovery-composition.json"
+    json_write(profile_path, compositions(work, reports))
     json_write(work / "compliance-review.json", dict(schema="treeforge.ss.compliance-review.v1",
+               recovery_composition_sha256=sha256_file(profile_path),
                providers=reports, release_eligible=False, source_commit=commit,
                license_review_sha256=sha256_file(work / "license-review/index.json"),
                release_selection_conflicts=selection_conflicts,

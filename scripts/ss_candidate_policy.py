@@ -180,7 +180,11 @@ def assess(work, package, name, digest, contract, patch_digest):
     if patch_digest:
         need(sha((package / "ss/patch-review.json").read_bytes()) == patch_digest,
              "candidate patch review drift")
-    evidence = dict(schema="treeforge.ss.policy-inventory.v1", provider=name,
+    from ss_distribution import review
+    distribution = review(package, name, doc["distribution"], contract)
+    for path in distribution["outstanding"]:
+        unknown.append(dict(reason="distribution input needs review", path=path))
+    evidence = dict(schema="treeforge.ss.policy-inventory.v1", provider=name, distribution=distribution,
         scope="Recovery runtime only; possible static inputs, not proof of linked object inclusion",
         license_inputs_sha256=digest, manifest_sha256=doc["manifest_sha256"],
         contract_sha256=contract, patch_review_sha256=patch_digest, original_contributions=terms,
