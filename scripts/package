@@ -2782,17 +2782,22 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
         "aosp-adbd-recovery": "STOCK_RECOVERY_ADBD_NOT_QUALIFIED",
         "debugfs": "PRISTINE_E2FSPROGS_REFERENCE_REQUIRED",
         "resize2fs": "PRISTINE_E2FSPROGS_REFERENCE_REQUIRED",
-        "treeforge-busybox": "SEPARATE_MUSL_BUILD",
-        "kexec-tools": "SEPARATE_STATIC_BUILD",
         "ext4-tools": "GOOGLE_PREBUILT_CONTRACT",
     }
+    from ss_static_candidates import BACKEND as STATIC_BACKEND, PROVIDERS as STATIC_PROVIDERS, stage_static
+    static_inputs = {}
+    bootstrap_busybox = None
     records, excluded, failed = [], [], []
     for p in PROVIDERS:
         name = p.provider_id
         line = "reference" if p.source_line == "aosp" else "development"
         kind = "runtime" if p.kind == "runtime" else "host"
         keys = [(line, kind, n) for n in (images if p.kind == "host-image-tools" else (p.module,))]
-        if p.kind not in ("host-single", "host-image-tools", "host-python-source", "runtime") or not all(
+        static = p.kind == "static-runtime"
+        if static:
+            need(name in STATIC_PROVIDERS, "unclassified static provider: " + name)
+            keys = []
+        elif p.kind not in ("host-single", "host-image-tools", "host-python-source", "runtime") or not all(
                 k in inputs for k in keys):
             need(name in exclusions, "unclassified or missing SS provider: " + name)
             excluded.append(name)
@@ -2836,6 +2841,7 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                              "BusyBox source archive drift")
                         stage_bootstrap_shell(p, payload, [])
                         need(sha256_file(dest / "bin/busybox") == sha256_file(binary), "BusyBox copy drift")
+                        bootstrap_busybox = sha256_file(dest / "bin/busybox")
             pristine = None
             if name in ("debugfs", "resize2fs"):
                 folder = work / "pristine" / name
@@ -2897,11 +2903,27 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                                     original_contributions=terms, policy_clearance=False)
                 json_write(package / "ss/patch-review.json", patch_review)
             legal = json.loads((package / "legal/LEGAL-SOURCES.json").read_bytes())
+            if static:
+                # These two providers have independently pinned upstream notices,
+                # not Android source projects. Verify them before counting them.
+                source = metadata_root(p) / "manifest.json"
+                contract = json.loads(source.read_bytes())
+                evidence = stage_static(ROOT, p, package, contract, put, commit)
+                static_inputs[name] = evidence
+                for rel, pin in evidence["inputs"].items():
+                    if rel.startswith("legal/"):
+                        legal["records"].append(dict(source_project=rel.split("/")[1],
+                            source_path=rel, package_path=rel, bytes=(package / rel).stat().st_size,
+                            sha256=pin))
+                        legal["upstream_legal_files"] += 1
+                json_write(package / "legal/LEGAL-SOURCES.json", legal)
+                json_write(package / "ss/static-evidence.json", evidence)
             need(legal["upstream_legal_files"] > 0, "no upstream legal files")
             for item in legal["records"]:
                 need(sha256_file(package / item["package_path"]) == item["sha256"], "legal digest mismatch")
-            source = metadata_root(p) / "manifest.json"
-            contract = json.loads(source.read_bytes())
+            if not static:
+                source = metadata_root(p) / "manifest.json"
+                contract = json.loads(source.read_bytes())
             info = payload_records(payload)
             actual = {r["path"]: r["sha256"] for r in info if "sha256" in r}
             old = {r["path"]: r["sha256"] for k in ("files", "payload_files", "executables", "runtime_files")
@@ -2911,6 +2933,10 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             delta = dict(missing=sorted(old.keys() - actual.keys()), added=sorted(actual.keys() - old.keys()),
                          changed=sorted(k for k in old.keys() & actual.keys() if old[k] != actual[k]))
             review = consumer_review(p, contract, actual, info, package)
+            if static:
+                need(actual == {evidence["executable"]: evidence["sha256"]}, "static payload drift")
+                review.update(backend=STATIC_BACKEND, static_evidence=evidence)
+                review["blockers"].append("review_static_distribution_terms")
             if pristine is not None:
                 review["pristine_archive_sha256"] = receipt["pristine_archive_sha256"]
                 review["blockers"].append("review_e2fsprogs_distribution_terms")
@@ -2932,11 +2958,13 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                 runtime_evidence(p, package, contract, actual, review)
             json_write(package / "ss/consumer-review.json", review)
             json_write(package / "ss/contract-delta.json", dict(delta, source_sha256=sha256_file(source)))
-            common = dict(provider=name, backend="ss", git_commit=commit, release_eligible=False,
+            common = dict(provider=name, backend=review["backend"], git_commit=commit, release_eligible=False,
                           publish_state="CANDIDATE_ONLY", installation_authorized=False)
             rebuild = source_rebuild_record(p, commit, epoch)
             rebuild.pop("release_tag", None)
-            rebuild.update(common, inputs=[inputs[k] for k in keys])
+            rebuild.update(common, inputs=[evidence] if static else [inputs[k] for k in keys])
+            if static:
+                rebuild.update(source_date_epoch=evidence["source_date_epoch"], archive_epoch=epoch)
             json_write(package / "SOURCE-REBUILD.json", rebuild)
             json_write(package / "manifest.json", dict(common, platform=p.platform, payload_files=info))
             json_write(package / "RELEASE.json", dict(common, compliance="REVIEW_REQUIRED"))
@@ -2958,6 +2986,10 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             print(f"SS_ARCHIVE_BLOCKED={name} REASON={exc}", flush=True)
     print(f"SS_ARCHIVE_SUMMARY VERIFIED={len(records)} BLOCKED={len(failed)} EXCLUDED={len(excluded)}")
     need(records and not failed, "candidate verification incomplete; no promotion")
+    need(set(static_inputs) == set(STATIC_PROVIDERS) and
+         static_inputs["treeforge-busybox"]["sha256"] == bootstrap_busybox,
+         "missing static candidates or Bootstrap BusyBox differs")
+    print("STATIC_PAIR=VERIFIED BOOTSTRAP_BUSYBOX=MATCH BACKEND=" + STATIC_BACKEND)
     need(commit == git_output("rev-parse", "HEAD"), "checkout changed during packaging")
     json_write(work / "candidate-index.json", dict(schema="treeforge.ss.candidates.v1", providers=records,
                excluded=excluded, exclusion_reasons={n: exclusions[n] for n in excluded},
@@ -2988,7 +3020,10 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
         if report.get("fec_source"):
             need(sha256_file(work / "fec-review" / name / "kit.json") == report["fec_source"]["sha256"],
                  "FEC kit drift: " + name)
+        need(report["backend"] == record["backend"] and
+             report.get("static_evidence") == static_inputs.get(name), "candidate backend drift")
         reports[name] = dict(blockers=report["blockers"], evidence=report["tracked_evidence"],
+                             backend=report["backend"], static_evidence=report.get("static_evidence"),
                              fec_source=report.get("fec_source"),
                              policy_inventory=report.get("policy_inventory"),
                              runtime_contract_sha256=report.get("runtime_contract_sha256"),
