@@ -108,6 +108,49 @@ def collect(provider, work, ss, plan, prefix, manifest, pins, local_reference, e
                 policy_clearance=False, release_eligible=False)
 
 
+def relink_review(dest, kit):
+    import hashlib
+    import os
+    from fec_rebuild import verify_export
+    from ss_runtime_check import verify
+
+    # Require an explicit pair. Never select the newest local build.
+    pair = [os.environ.get("TREEFORGE_FEC_" + key) for key in ("BASELINE", "MODIFIED")]
+    if pair == [None, None]:
+        return None
+    need(all(pair), "supply both FEC export directories")
+    root = Path(__file__).resolve().parent.parent / "out"
+    decoder = "external/fec/decode_rs_char.c"
+    body = (dest / "source" / decoder).read_bytes()
+    token = b"return retval;"
+    marker = b"TREEFORGE_FEC_RELINK_TEST"
+    need(body.count(token) == 1 and marker not in body, "unexpected FEC decoder")
+    replacement = b'asm volatile("" : : "r"("' + marker + b'"));\n  return retval;'
+    modified = hashlib.sha256(body.replace(token, replacement)).hexdigest()
+    results = {}
+    for label, raw in zip(("baseline", "modified"), pair):
+        path = Path(raw)
+        need(path.is_absolute() and path.resolve(strict=True) == path and root in path.parents,
+             "FEC export must be an absolute unlinked directory under Toolchain out")
+        rt = path / "runtime"
+        need(rt.resolve(strict=True) == rt, "linked FEC runtime")
+        changed = {decoder: modified} if label == "modified" else {}
+        closure = verify(rt, "fastbootd", "native")
+        evidence = rt / "evidence.json"
+        manifest = rt / "manifest.json"
+        actual = verify_export(rt, kit, changed)
+        data = (rt / LIB).read_bytes()
+        need((marker in data) == bool(changed) and hashlib.sha256(data).hexdigest() == actual
+             and digest(evidence) == closure["evidence"]["sha256"]
+             and digest(manifest) == closure["manifest_sha256"], "FEC marker or evidence mismatch")
+        results[label] = dict(library_sha256=actual, manifest_sha256=closure["manifest_sha256"],
+                              evidence_sha256=closure["evidence"]["sha256"], marker_present=bool(changed),
+                              decoder_sha256=changed.get(decoder, kit["captured_inputs"][decoder]))
+    return dict(schema="treeforge.ss.fec-relink.v1", target="native Recovery fastbootd",
+                scope="shared library and recorded compile routes only", exports=results,
+                marker=marker.decode(), modification=replacement.decode(), policy_clearance=False)
+
+
 def package_kit(work, package, name, doc, distribution, put, write):
     kit = doc.get("fec_source")
     hits = distribution["fec_symbol_hits"]
@@ -127,7 +170,10 @@ def package_kit(work, package, name, doc, distribution, put, write):
     kit.update(defined_symbols=hits[path], runtime_manifest_sha256=doc["manifest_sha256"],
                evidence_sha256=doc["evidence_sha256"], instructions_sha256=digest(dest / "FEC-REBUILD.md"),
                helper_sha256=digest(dest / "fec_rebuild.py"))
+    proof = relink_review(dest, kit)
+    kit.update(relink_review=proof, relink_verified=bool(proof))
     result = write(dest / "kit.json", kit)
     print(f"SS_FEC_SOURCE={name} FILES={len(kit['source_files'])} UNITS={len(kit['compile_routes'])} "
-          "PAYLOAD_MATCH=YES RELINK=NOT_TESTED")
-    return dict(sha256=result, library_sha256=kit["library_sha256"], relink_verified=False)
+          f"PAYLOAD_MATCH=YES RELINK={'VERIFIED' if proof else 'NOT_TESTED'}")
+    return dict(sha256=result, library_sha256=kit["library_sha256"], relink_verified=bool(proof),
+                relink_review=proof)

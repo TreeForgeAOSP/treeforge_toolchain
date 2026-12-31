@@ -2659,7 +2659,9 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                               json.loads(policy_path.read_bytes())["distribution"], put, write_review)
             if kit:
                 review["fec_source"] = report["fec_source"] = kit
-                review["blockers"].append("verify_fec_relink_and_distribution_terms")
+                if not kit["relink_verified"]:
+                    review["blockers"].append("verify_fec_relink")
+                review["blockers"].append("review_fec_distribution_terms")
                 for leaf in ("kit.json", "fec_rebuild.py", "FEC-REBUILD.md"):
                     put(package / "ss/fec-source" / leaf, work / "fec-review" / name / leaf)
             for leaf in ("runtime-contract.json", "policy-inventory.json", "NOTICE.candidate.txt"):

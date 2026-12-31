@@ -46,7 +46,10 @@ def main():
     subprocess.run(["sh", "ss.sh", "build", "--standalone", "--arch", "arm64", "--api", "35",
                     "--native-product", kit["profile"], "--export-runtime", str(out),
                     "--runtime-evidence", "fastbootd"], cwd=ss, check=True)
-    rt = out / "runtime"
+    verify_export(out / "runtime", kit, changed)
+
+
+def verify_export(rt, kit, changed):
     manifest = rt / "manifest.json"
     doc = json.loads(manifest.read_bytes())
     proof = json.loads((rt / "evidence.json").read_bytes())
@@ -61,7 +64,11 @@ def main():
     check(len(plans) == 1 and actual == item["SHA256"] == plans[0]["OutputSHA256"][item["BuildOutput"]],
           "unbound libfec output")
     plan = plans[0]
-    producers = {key: a for a in plan["Actions"] for key in a["Outputs"] or []}
+    producers = {}
+    for action in plan["Actions"]:
+        for key in action["Outputs"] or []:
+            check(key not in producers, "ambiguous action output: " + key)
+            producers[key] = action
     todo, seen, compiled = [item["BuildOutput"]], set(), set()
     while todo:
         key = todo.pop()
@@ -83,6 +90,7 @@ def main():
     else:
         check(actual == kit["library_sha256"], "baseline bytes differ from candidate")
         print("BASELINE_LIBFEC=MATCH COMPILE_INPUTS=VERIFIED")
+    return actual
 
 
 if __name__ == "__main__":

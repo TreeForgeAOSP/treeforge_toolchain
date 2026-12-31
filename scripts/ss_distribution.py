@@ -9,6 +9,43 @@ import subprocess
 from ss_development import need
 
 
+def file_terms(platform, rel, record):
+    # Evidence only. A source banner is not a license determination.
+    if record["status"] != "pinned_blob":
+        return dict(status="unverified", signals=[])
+    data = (platform / rel).read_bytes()
+    need(hashlib.sha256(data).hexdigest() == record["sha256"], "source banner drift: " + rel)
+    banner = data[:4096].decode("utf-8", errors="replace")
+    signals = {tag for tag, pattern in (
+        ("BSD", r"\bBSD\b"), ("Apache", r"Apache License|Apache-2\.0"),
+        ("LGPL", r"\bLGPL\b|Lesser General Public License"),
+        ("GPL", r"\bGPL\b|GNU General Public License"),
+        ("MPL", r"\bMPL\b|Mozilla Public License"),
+        ("MIT", r"\bMIT\b"), ("public-domain", r"public domain"),
+        ("license-reference", r"\bLICENSE\b|\bCOPYING\b"))
+        if re.search(pattern, banner, re.I)}
+    spdx = re.findall(r"SPDX-License-Identifier:\s*([^\r\n*]+)", banner)
+    return dict(status="observed" if signals or spdx else "no_banner_match",
+                signals=sorted(signals), spdx_lines=[s.strip() for s in spdx],
+                third_party="/third_party/" in rel, license_inferred=False)
+
+
+def distribution_inputs(platform, files, routes, upstream):
+    notices = {"external/zstd": ("LICENSE", "COPYING"), "external/libchrome": ("NOTICE",),
+               "external/selinux/libselinux": ("LICENSE",)}
+    result = {}
+    for project, paths in notices.items():
+        entries = {rel: file_terms(platform, rel, record) for rel, record in files.items()
+                   if rel.startswith(project + "/")}
+        if not entries:
+            continue
+        terms = {leaf: upstream(project + "/" + leaf, False) for leaf in paths}
+        reached = {path: hit[project] for path, hit in routes.items() if project in hit}
+        result[project] = dict(files=entries, notices=terms, possible_routes=reached,
+                               review_required=True, license_inferred=False)
+    return result
+
+
 def trace(plan, prefix, artifacts, document, upstream, platform):
     projects = ("external/fec", "external/zstd", "external/libchrome", "external/selinux/libselinux")
     producers, sources, files = {}, {}, {}
@@ -85,8 +122,10 @@ def trace(plan, prefix, artifacts, document, upstream, platform):
                      "generated AIDL compilation differs from receipt: " + rel)
                 compiled[rel] = inputs[src]
         aidl[iface] = dict(origins=origins, compiled=compiled, generation_key=receipt["Key"],
-                           output_count=len(receipt["Outputs"]), output_license_inferred=False)
+                           output_count=len(receipt["Outputs"]), output_sha256=receipt["Outputs"],
+                           output_license_inferred=False, output_review_required=True)
     return dict(compile_inputs=files, supplemental_headers=headers, possible_routes=routes,
+                component_terms=distribution_inputs(platform, files, routes, upstream),
                 aidl=aidl, archive_extraction_proven=False)
 
 
@@ -98,7 +137,22 @@ def review(package, name, lanes, contract):
         for record in list(lane["compile_inputs"].values()) + list(lane["supplemental_headers"].values()):
             if record["status"] != "pinned_blob":
                 pending.append(record["path"])
+        for project, group in lane["component_terms"].items():
+            files = group["files"]
+            unmatched = sorted(p for p, row in files.items() if row["status"] != "observed")
+            flagged = sorted(p for p, row in files.items() if row.get("third_party") or
+                             set(row["signals"]) & {"GPL", "LGPL", "MPL"})
+            group.update(no_verified_banner=unmatched, manual_priority=flagged)
+            for record in group["notices"].values():
+                if record["status"] != "pinned_blob":
+                    pending.append(record["path"])
+            print(f"SS_COMPONENT_TERMS={name} ROLE={role} PROJECT={project} FILES={len(files)} "
+                  f"NO_BANNER={len(unmatched)} PRIORITY={len(flagged)} ROUTES={len(group['possible_routes'])}")
         for iface, entry in lane["aidl"].items():
+            outputs = entry["output_sha256"]
+            need(outputs and all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
+                                 for v in outputs.values()), "invalid AIDL output digest: " + iface)
+            entry["not_directly_compiled"] = sorted(set(outputs) - set(entry["compiled"]))
             matched = sum(x["apache_header"] for x in entry["origins"].values())
             print(f"SS_AIDL_INPUTS={name} INTERFACE={iface} PINNED_APACHE_HEADERS={matched}/"
                   f"{len(entry['origins'])} COMPILED={len(entry['compiled'])}")

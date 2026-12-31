@@ -182,6 +182,21 @@ def assess(work, package, name, digest, contract, patch_digest):
              "candidate patch review drift")
     from ss_distribution import review
     distribution = review(package, name, doc["distribution"], contract)
+    aidl_outputs = {}
+    for role, lane in distribution["lanes"].items():
+        for project, group in lane["component_terms"].items():
+            for record in group["notices"].values():
+                included = record.get("sha256") in notices and record["status"] == "pinned_blob"
+                record["included_in_candidate_notice"] = included
+                if not included:
+                    unknown.append(dict(reason="component notice not bound", path=record["path"]))
+        for iface, entry in lane["aidl"].items():
+            aidl_outputs[role + ":" + iface] = dict(
+                generator_revision=generator.get("revision") if generator else None,
+                generation_key=entry["generation_key"], outputs=entry["output_count"],
+                directly_compiled=len(entry["compiled"]), output_license_inferred=False,
+                status="review_generated_output_terms")
+    distribution["aidl_output_review"] = aidl_outputs
     for path in distribution["outstanding"]:
         unknown.append(dict(reason="distribution input needs review", path=path))
     evidence = dict(schema="treeforge.ss.policy-inventory.v1", provider=name, distribution=distribution,
@@ -191,7 +206,7 @@ def assess(work, package, name, digest, contract, patch_digest):
         notice_sha256=sha(notice.read_bytes()), notices=dict(notices), projects=projects,
         potential_obligations=share, manual_review=unknown, gaps=doc["gap_counts"],
         llvm_source_terms=llvm, aidl_generator=generator, permissive_conditions=permitted,
-        generated_output_review_required=bool(generator),
+        generated_output_review_required=bool(generator or aidl_outputs),
         unresolved_inputs=doc["unresolved_inputs"], checkshare="not_run",
         policy_clearance=False, release_eligible=False)
     result = write(package / "ss/policy-inventory.json", evidence)
@@ -201,4 +216,4 @@ def assess(work, package, name, digest, contract, patch_digest):
           f"REVIEW_CONDITIONS={len(share)} MANUAL={len(unknown)} CLEARANCE=NO")
     return dict(sha256=result, notice_sha256=evidence["notice_sha256"],
                 project_count=len(projects), possible_obligations=len(share), manual=len(unknown),
-                generated_output_review_required=bool(generator))
+                generated_output_review_required=bool(generator or aidl_outputs))
