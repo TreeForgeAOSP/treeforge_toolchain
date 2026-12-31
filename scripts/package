@@ -2635,17 +2635,28 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             report["incompatible_shared_paths"] = collisions
             if collisions:
                 review["blockers"].append("shared_root_byte_conflict")
-            previous = contract.get("runtime_dependencies", {})
-            if previous:
-                peer = previous["provider"].split("/")[0]
-                matches = {}
-                for old_path in previous["reused_identical_android_paths"]:
-                    path = "/system/bin/linker64" if old_path == "/system/lib64/ld-android.so" else old_path
-                    matches[old_path] = any(name in group and peer in group
-                                            for group in owners.get(path, {}).values())
-                report["legacy_sharing"] = dict(provider=peer, identical=matches)
-                print("SS_LEGACY_SHARED=" + name + " IDENTICAL=" + str(sum(matches.values()))
-                      + "/" + str(len(matches)))
+            from ss_candidate_policy import assess, deployment
+            from ss_license_review import write as write_review
+            layout = deployment(name, roots, actual, contract.get("runtime_dependencies"), owners)
+            layout_hash = write_review(package / "ss/runtime-contract.json", layout)
+            review["runtime_contract_sha256"] = layout_hash
+            report["runtime_contract_sha256"] = layout_hash
+            prior = layout["previous_paths"]
+            same = sum(x["identical"] for x in prior.values())
+            if prior and same != len(prior):
+                review["blockers"].append("legacy_shared_path_mismatch")
+            if prior or review["loader"].get("replaces_path"):
+                review["blockers"].append("validate_consumer_runtime_migration")
+            print(f"SS_RUNTIME_CONTRACT={name} SELF_CONTAINED=YES LEGACY_MATCH={same}/{len(prior)}")
+            policy = assess(work, package, name, review["license_inputs_sha256"],
+                            layout_hash, review.get("patch_review_sha256"))
+            for leaf in ("runtime-contract.json", "policy-inventory.json", "NOTICE.candidate.txt"):
+                put(package / "ss" / leaf, work / "policy-review" / name / leaf)
+            review["policy_inventory"] = report["policy_inventory"] = policy
+            if policy["possible_obligations"]:
+                review["blockers"].append("evaluate_source_sharing_conditions")
+            if policy["manual"]:
+                review["blockers"].append("manual_license_resolution")
         else:
             need(name == "snapuserd_ramdisk", "missing SS runtime inventory: " + name)
             report["runtime_roots"] = [dict(path=k, sha256=v, module=p.module) for k,v in actual.items()]
@@ -2737,7 +2748,7 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             blockers.append("verify_runtime_license_inventory")
         if contract.get("compliance"):
             blockers.append("regenerate_compliance_evidence")
-        if contract.get("runtime_dependencies"):
+        if contract.get("runtime_dependencies") and name not in runtime_inputs:
             blockers.append("review_previous_shared_provider")
         return dict(schema="treeforge.ss.consumer-review.v1", provider=name,
                     release=ANDROID_RELEASE + "-" + p.platform, backend="ss",
@@ -2875,7 +2886,7 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                      mapped[0]["SHA256"] == actual[loader], "packaged linker identity mismatch")
                 review["loader"] = dict(soname="ld-android.so", path=loader, sha256=actual[loader])
                 if "rootfs/system/lib64/ld-android.so" in delta["missing"]:
-                    review["blockers"].append("review_legacy_loader_path")
+                    review["loader"]["replaces_path"] = "rootfs/system/lib64/ld-android.so"
                 print("SS_LOADER_VERIFIED=" + name + " SONAME=ld-android.so")
             if kind == "runtime":
                 runtime_evidence(p, package, contract, actual, review)
@@ -2928,7 +2939,15 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
             need(sha256_file(work / "license-review" / (name + ".json")) ==
                  report["license_inputs_sha256"] == license_inputs[name]["sha256"],
                  "license input review drift: " + name)
+            policy_dir = work / "policy-review" / name
+            policy = report["policy_inventory"]
+            need(sha256_file(policy_dir / "runtime-contract.json") == report["runtime_contract_sha256"]
+                 and sha256_file(policy_dir / "policy-inventory.json") == policy["sha256"]
+                 and sha256_file(policy_dir / "NOTICE.candidate.txt") == policy["notice_sha256"],
+                 "candidate policy or runtime contract drift: " + name)
         reports[name] = dict(blockers=report["blockers"], evidence=report["tracked_evidence"],
+                             policy_inventory=report.get("policy_inventory"),
+                             runtime_contract_sha256=report.get("runtime_contract_sha256"),
                              license_inputs=license_inputs.get(name),
                              runtime_evidence_sha256=report.get("runtime_evidence_sha256"),
                              loader=report.get("loader"), archive_sha256=record["sha256"])
