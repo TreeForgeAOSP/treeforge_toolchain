@@ -8,6 +8,7 @@ import re
 import subprocess
 
 from ss_development import need
+from ss_module_owners import STAGES, supplement
 from ss_source_guard import reviewed_boringssl_visibility
 
 
@@ -162,6 +163,16 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
             need(sha(target.read_bytes()) == digest, "notice copy drift")
         return record
 
+    def upstream(rel, notice):
+        # Supplemental files are not captured SS inputs. Require the reviewed
+        # Blueprint digest and the upstream tree entry independently.
+        src = platform / rel
+        if not src.exists():
+            return dict(path=rel, status="source_unavailable")
+        need(src.resolve(strict=True) == src and src.is_file() and
+             src.stat().st_size <= 32 * 1024 * 1024, "unsafe supplemental source")
+        return document(rel, rel, {rel: sha(src.read_bytes())}, notice)
+
     for provider, (summary, path) in sorted(diagnostics.items()):
         raw = path.read_bytes()
         need(sha(raw) == summary["sha256"], "diagnostic changed: " + provider)
@@ -173,6 +184,21 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
         inventory, references, notices, unresolved, missing_outputs = [], {}, set(), {}, []
         reasons, states = Counter(), Counter()
         choices = {}
+        target = runtime_inputs[provider]["Target"]
+        staged = None
+        if target in STAGES:
+            # Preview has already reproduced and compared the entire stage.
+            raw_provider = (path.parents[2] / "provider.json").read_bytes()
+            meta = json.loads(raw_provider)
+            need(meta["module"] == target and
+                 meta["recovery_closure"]["manifest_sha256"] == report["ManifestSHA256"] and
+                 meta["recovery_closure"]["evidence"]["sha256"] == summary["sha256"],
+                 "staged owner manifest mismatch")
+            staged = dict(source_commit=meta["source_commit"], provider_sha256=sha(raw_provider),
+                          blueprint_sha256=meta["staged_inputs"]["Android.bp"],
+                          target=target, patch_license_review_required=True)
+        ownership = Counter()
+        uncovered = set()
         for plan in report["Plans"]:
             role = plan["Role"]
             inputs = plan.get("InputSHA256") or {}
@@ -228,10 +254,18 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                             keep(text, True)
                         licenses.append(dict(name=lic["Name"], blueprint=lic["Blueprint"],
                                              kinds=kinds, notice_inputs=texts))
+                supplemental = None
                 if not licenses:
                     gaps.append("no resolved licenses")
+                    supplemental = supplement(m, target, staged, upstream)
+                    if supplemental and supplemental["verified_upstream"]:
+                        ownership[supplemental["kind"]] += 1
+                        notices.update(x["sha256"] for x in supplemental["notices"])
+                    else:
+                        uncovered.add(m["Name"])
                 reasons.update(set(gaps))
                 inventory.append(dict(role=role, module=m["Name"], kind=m["Kind"], blueprint=bp,
+                                      supplemental_owner=supplemental,
                                       static=m.get("Static"), whole_static=m.get("WholeStatic"),
                                       shared=m.get("Shared"), runtime=m.get("Runtime"), licenses=licenses, gaps=sorted(set(gaps))))
         special = {}
@@ -258,11 +292,30 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
             lane = report["Plans"][0 if item["Path"] == "bin/linker64" else 1]
             matched = (lane.get("OutputSHA256") or {}).get(item["BuildOutput"])
             if item["Path"] == "bin/linker64":
-                # publishInterpreter prefixes symbols after the action snapshot.
-                # An intermediate digest cannot attest the final exported bytes.
+                # Verify the full logical LLD -> objcopy -> export chain.
                 before = item["BuildOutput"] + ".unprefixed"
                 original = (lane.get("OutputSHA256") or {}).get(before)
+                dst = item["BuildOutput"]
+                producers = [a for a in lane["Actions"] if before in (a["Outputs"] or [])]
+                final = [a for a in lane["Actions"] if dst in (a["Outputs"] or [])]
+                need(dst == "linker.arm64" and lane["Role"] == "interpreter" and
+                     len(producers) == 1 and producers[0]["Tool"] == "lld" and
+                     re.fullmatch("[a-f0-9]{64}", original or "") and len(final) == 1,
+                     "missing linker prefix evidence; refresh with ./scripts/build --ss-runtime-evidence")
+                action = final[0]
+                args = ["--prefix-symbols=__dl_", before, dst]
+                tool, bundle = action["ToolIdentity"], action.get("BundleSHA256", "")
+                env = ["LC_ALL=C", "LD_LIBRARY_PATH=bionic-tools/" + bundle + "/lib"]
+                def vector(values):
+                    return sha(json.dumps(values, separators=(",", ":")).encode())
+                need(action["Tool"] == "llvm-objcopy" and action["Inputs"] == [before] and
+                     action["Outputs"] == [dst] and action.get("Arguments") == args and
+                     all(re.fullmatch("[a-f0-9]{64}", x) for x in (tool, bundle)) and
+                     action["ArgumentsSHA256"] == vector(args) and action["EnvironmentSHA256"] == vector(env) and
+                     action["FlagSHA256"] == [sha(x.encode()) for x in args] and matched == item["SHA256"],
+                     "invalid linker prefix evidence: " + provider)
                 special[item["Path"]] = dict(kind="interpreter", producer=item["Producer"],
+                    prefix_action=action,
                     intermediate=before, intermediate_sha256=original, final_action_sha256=matched,
                     manifest_sha256=item["SHA256"])
                 print("SS_LINKER_SOURCE=" + provider, "INTERMEDIATE=" + ("YES" if original else "NO"),
@@ -275,6 +328,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
         proof = dict(schema="treeforge.ss.license-inputs.v1", provider=provider,
                      evidence_sha256=summary["sha256"], manifest_sha256=report["ManifestSHA256"],
                      limitations=report["Limitations"], release_selections=choices, modules=inventory,
+                     supplemental_counts=dict(ownership), missing_upstream_owners=sorted(uncovered),
                      special_outputs=special, files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
                      outputs_without_action_digest=sorted(set(missing_outputs) | {
                          k for k, v in special.items() if v["kind"] == "link_bound_prebuilt"}),
@@ -288,6 +342,8 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
               "NOTICES=" + str(len(notices)), "FILES=" + json.dumps(dict(states), sort_keys=True),
               "SELECTIONS=" + str(results[provider]["selection_count"]),
               "UNBOUND_OUTPUTS=" + ",".join(missing_outputs))
+        print("SS_UPSTREAM_OWNERS=" + provider, json.dumps(dict(ownership), sort_keys=True),
+              "UNRESOLVED=" + (",".join(sorted(uncovered)) or "none"), "POLICY_CLEARANCE=NO")
         print("SS_LICENSE_GAPS=" + provider, json.dumps(reasons.most_common(6)))
         del report
     conflicts = [{"role": role, "flag": key, "values": dict(groups)}
