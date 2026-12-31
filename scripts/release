@@ -82,15 +82,49 @@ parser.add_argument(
 
 parser.add_argument("--ss-candidates", action="store_true",
                     help="Build and verify isolated SS candidate archives; never publish or use dist")
+parser.add_argument("--review-evidence", action="store_true",
+                    help="Use one retained FEC pair and its isolated SS AIDL cache; preview only")
 parser.add_argument("--fetch-reference", action="store_true",
                     help="With --ss-candidates only, fetch missing pinned Android Git trees")
 args = parser.parse_args()
+if args.review_evidence and not args.ss_candidates:
+    parser.error("--review-evidence requires --ss-candidates")
 if args.fetch_reference and not args.ss_candidates:
     parser.error("--fetch-reference requires --ss-candidates")
 
 if args.ss_candidates:
     if args.publish or args.repository or args.provider:
         parser.error("--ss-candidates cannot publish, select a repository or filter providers")
+    if args.review_evidence:
+        def single(key, folder, pattern, levels):
+            if key in os.environ:
+                path = Path(os.environ[key])
+            else:
+                matches = list(folder.glob(pattern))
+                if len(matches) != 1:
+                    parser.error(f"{len(matches)} matches for {pattern}; explicitly set {key}")
+                path = matches[0].parents[levels]
+            if not path.is_absolute() or not path.is_dir() or path.resolve() != path:
+                parser.error(f"expected an absolute, unlinked directory for {key}")
+            os.environ[key] = str(path)
+            return path
+
+        out = ROOT / "out"
+        single("TREEFORGE_FEC_BASELINE", out, "fec-baseline-*/runtime/manifest.json", 1)
+        modified = single("TREEFORGE_FEC_MODIFIED", out,
+                          "fec-relink-*/export-*/runtime/manifest.json", 1)
+        single("TREEFORGE_SS_AIDL_CACHE", modified.parent / "cache",
+               "**/ssaidl_android_hardware_boot_V1_ndk_archive.json", 0)
+        # Discovery only: never add an unreviewed host text to an archive.
+        import hashlib
+        for license_id in ("MPL-1.1", "GPL-2", "LGPL-2.1"):
+            path = Path("/usr/share/common-licenses") / license_id
+            if path.is_file() and path.resolve() == path and path.stat().st_size <= 131072:
+                raw = path.read_bytes()
+                print(f"SS_LOCAL_LICENSE={license_id} SIZE={len(raw)} "
+                      f"SHA256={hashlib.sha256(raw).hexdigest()} INCLUDED=NO", flush=True)
+            else:
+                print(f"SS_LOCAL_LICENSE={license_id} UNAVAILABLE", flush=True)
     command = [str(ROOT / "scripts/package"), "--ss-candidates"]
     if args.fetch_reference:
         command.append("--fetch-reference")

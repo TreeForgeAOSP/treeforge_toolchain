@@ -62,6 +62,36 @@ def collect(lanes, upstream, platform, work, provider):
     return files
 
 
+def aidl_origins(receipt, doc):
+    # Map each direct NDK unit and its three headers. Previous API dumps
+    # are still part of the digest-bound group, not direct producers.
+    iface = receipt["Interface"]
+    lane = doc["distribution"]["executable"]["aidl"][iface]
+    need(lane["generation_key"] == receipt["Key"] and
+         lane["output_sha256"] == receipt["Outputs"], "AIDL lane changed")
+    mapping = {}
+    for key, value in receipt["Inputs"].items():
+        origin = lane["origins"][key]
+        src = origin["source"]
+        need(src["status"] == "pinned_blob" and src["sha256"] == value
+             and doc["component_sources"][src["path"]]["sha256"] == value, "AIDL source drift")
+        if not key.startswith("input/"):
+            continue
+        rel = key.removeprefix("input/").removesuffix(".aidl")
+        folder, name = rel.rsplit("/", 1)
+        stem = name[1:] if re.match(r"I[A-Z]", name) else name
+        unit = "src/" + rel + ".cpp"
+        need(lane["compiled"].get(unit) == receipt["Outputs"][unit], "missing compiled AIDL unit")
+        paths = [unit] + ["include/aidl/" + folder + "/" + h + ".h"
+                          for h in (name, "Bn" + stem, "Bp" + stem)]
+        for path in paths:
+            need(path not in mapping, "ambiguous AIDL output: " + path)
+            mapping[path] = dict(input_path=src["path"], input_sha256=value,
+                                 input_apache_header=origin["apache_header"])
+    need(set(mapping) == set(receipt["Outputs"]), "unmapped NDK outputs: " + iface)
+    return mapping
+
+
 def generated(package, doc):
     directory = os.environ.get("TREEFORGE_SS_AIDL_CACHE")
     result = {}
@@ -86,6 +116,7 @@ def generated(package, doc):
         bundle = json.loads(raw[65:])
         need(bundle["Key"] == receipt["Key"] and set(bundle["Outputs"]) == set(receipt["Outputs"]),
              "AIDL cache key or output set mismatch: " + alias)
+        origins = aidl_origins(receipt, doc)
         for rel, value in bundle["Outputs"].items():
             need(re.fullmatch(r"(?:src/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.cpp|"
                               r"include/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.h)", rel), "AIDL output path")
@@ -96,7 +127,9 @@ def generated(package, doc):
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(data)
             need(digest(dst) == expected, "generated copy mismatch")
-            entry["files"][rel] = dict(sha256=expected,
+            entry["files"][rel] = dict(sha256=expected, direct_origin=origins[rel],
+                spdx_lines=[line.strip()[:256] for line in data.decode("utf-8").splitlines()
+                            if "SPDX-License-Identifier:" in line],
                 apache_header=b"Licensed under the Apache License, Version 2.0" in data[:2048])
         entry.update(status="bytes_verified", cache_sha256=sha(raw))
     expected = {iface for lane in doc["distribution"].values() for iface in lane["aidl"]}
@@ -128,11 +161,27 @@ def package_sources(work, package, name, doc, chunks):
             continue
         additions[rel] = sha(body)
         chunks.extend([b"\n" + b"=" * 72 + b"\n", rel.encode() + b"\n\n", body, b"\n"])
+    nspr = {}
+    if CHROME + "nspr/prtime.cc" in records:
+        for leaf in ("prtime.cc", "prtime.h", "LICENSE"):
+            rel = CHROME + "nspr/" + leaf
+            body = (package / "ss/component-review/source" / rel).read_bytes()
+            need(sha(body) == records[rel]["sha256"] and
+                 b"MPL 1.1/GPL 2.0/LGPL 2.1" in body and
+                 b"END LICENSE BLOCK" in body, "NSPR alternative notice drift: " + leaf)
+            nspr[leaf] = records[rel]["sha256"]
+        print(f"SS_NSPR={name} NOTICE_BLOCKS={len(nspr)} LICENSE_SELECTED=NO")
     outputs = generated(package, doc)
+    if outputs:
+        mapped = [f for group in outputs.values() for f in group["files"].values()]
+        print(f"SS_AIDL_ORIGINS={name} MAPPED={len(mapped)} "
+              f"INPUT_APACHE={sum(f['direct_origin']['input_apache_header'] for f in mapped)} "
+              f"OUTPUT_SPDX={sum(bool(f['spdx_lines']) for f in mapped)} RIGHTS_INFERRED=NO")
     count = sum(len(entry["files"]) for entry in outputs.values())
     headers = sum(f["apache_header"] for entry in outputs.values() for f in entry["files"].values())
     print(f"SS_COMPONENT_KIT={name} FILES={len(records)} EXTRA_NOTICES={len(additions)} "
           f"AIDL_GROUPS={len(outputs)} GENERATED={count} APACHE_HEADERS={headers}")
     return dict(source_files=records, extra_notice_sha256=additions, generated=outputs,
                 scope="selected compile units, supporting materials and interface inputs; not a full build tree",
-                nspr_license_selected=False, policy_clearance=False, release_eligible=False)
+                nspr_notice_blocks=nspr, nspr_license_selected=False,
+                policy_clearance=False, release_eligible=False)

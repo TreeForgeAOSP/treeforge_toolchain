@@ -81,5 +81,36 @@ def aidl(receipts, upstream, local_reference, platform, env, files, notices, out
         dest.write_bytes(notice)
     need(dest.read_bytes() == notice, "generator notice copy drift")
     notices.add(key)
+    # The installed generator may come from a different revision than the
+    # platform. Compare selected NDK emitters with that exact tree, offline.
+    emitters = {}
+    for leaf in ("generate_ndk.cpp", "aidl_to_ndk.cpp", "aidl_to_cpp_common.cpp"):
+        tree = subprocess.check_output(["git", "--git-dir", str(repo), "ls-tree", "-z",
+                                        rev, "--", leaf], env=env)
+        match = re.fullmatch(rb"100644 blob ([0-9a-f]{40})\t" + re.escape(leaf.encode()) + rb"\x00", tree)
+        if not match:
+            emitters[leaf] = dict(status="not_in_generator_tree")
+            continue
+        blob = match[1].decode()
+        row = emitters[leaf] = dict(blob=blob, status="generator_bytes_unavailable")
+        path = platform / project / leaf
+        body = None
+        if path.is_file() and path.resolve() == path and path.stat().st_size <= 4194304:
+            data = path.read_bytes()
+            if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == blob:
+                body = data
+        if body is None:
+            cached = subprocess.run(["git", "--git-dir", str(repo), "cat-file", "blob", blob],
+                                    env=env, capture_output=True)
+            if cached.returncode or len(cached.stdout) > 4194304:
+                continue
+            body = cached.stdout
+        need(hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest() == blob,
+             "generator emitter drift: " + leaf)
+        row.update(status="pinned_blob", sha256=hashlib.sha256(body).hexdigest(),
+                   apache_header=b"Licensed under the Apache License, Version 2.0" in body[:2048])
+    result["ndk_emitters"] = emitters
+    for leaf, row in emitters.items():
+        print(f"SS_AIDL_EMITTER={leaf} STATUS={row['status']} APACHE_HEADER={row.get('apache_header')}")
     return dict(result, status="generator_documents_verified", documents=checks,
                 spdx="Apache-2.0", scope="generator only; interface and generated output separate")

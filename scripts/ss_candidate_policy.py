@@ -198,6 +198,11 @@ def assess(work, package, name, digest, contract, patch_digest):
                 generation_key=entry["generation_key"], outputs=entry["output_count"],
                 directly_compiled=len(entry["compiled"]), output_license_inferred=False,
                 status="review_generated_output_terms")
+    if aidl_outputs:
+        emitters = (generator or {}).get("ndk_emitters", {})
+        if not emitters or not all(x.get("apache_header") and x["status"] == "pinned_blob"
+                                   for x in emitters.values()):
+            unknown.append(dict(reason="NDK generator source review incomplete"))
     distribution["aidl_output_review"] = aidl_outputs
     distribution["component_kit"] = components
     for iface, group in components["generated"].items():
