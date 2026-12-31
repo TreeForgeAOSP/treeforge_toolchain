@@ -827,12 +827,12 @@ def add_runtime_closure(
     return copied_sources
 
 
-def find_capex(product_output: Path) -> Path:
+def find_stock_adbd_apex(product_output: Path) -> Path:
     from adbd_container import select
     try:
         return select(ROOT, product_output)
     except (OSError, ValueError, KeyError) as exc:
-        die("stock adbd CAPEX identity: " + str(exc))
+        die("stock adbd APEX identity: " + str(exc))
 
 
 def metadata_root(provider: Provider) -> Path | None:
@@ -1573,13 +1573,13 @@ def package_payload(
             )
 
     elif provider.kind == "capex":
-        from adbd_container import CAPEX, compare, pins, LIMIT
-        source = find_capex(runtime_root(provider))
-        destination = payload / "rootfs/system/apex" / CAPEX
+        from adbd_container import APEX, compare, pins, LIMIT
+        source = find_stock_adbd_apex(runtime_root(provider))
+        destination = payload / "apex" / APEX
         copy_file(source, destination)
         if (destination.stat().st_size > LIMIT or
-                not compare(destination.read_bytes(), True, pins(ROOT))["paired"]):
-            die("stock adbd CAPEX changed during staging")
+                not compare(destination.read_bytes(), False, pins(ROOT))["standalone_match"]):
+            die("stock adbd APEX changed during staging")
 
         source_files.append(source)
 

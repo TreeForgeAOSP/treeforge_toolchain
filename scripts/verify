@@ -509,18 +509,18 @@ def verify_consumer_manifest(
             ).append(payload_file)
 
         if provider == "aosp-adbd":
-            from adbd_container import CAPEX, compare, pins, LIMIT
+            from adbd_container import APEX, compare, pins, LIMIT
             import zipfile
-            outer = payload_root / "rootfs/system/apex" / CAPEX
-            if (not outer.is_file() or outer.resolve() != outer or outer.stat().st_size > LIMIT
-                    or [p for group in payload_by_sha.values() for p in group] != [outer]):
-                fail("aosp-adbd: expected exactly the canonical compressed container")
+            apex = payload_root / "apex" / APEX
+            if (not apex.is_file() or apex.resolve() != apex or apex.stat().st_size > LIMIT
+                    or [p for group in payload_by_sha.values() for p in group] != [apex]):
+                fail("aosp-adbd: expected exactly the revision 2 standalone APEX")
             try:
-                pair = compare(outer.read_bytes(), True, pins(ROOT))
+                result = compare(apex.read_bytes(), False, pins(ROOT))
             except (ValueError, OSError, RuntimeError, KeyError, zipfile.BadZipFile) as exc:
-                fail("aosp-adbd: invalid CAPEX: " + str(exc))
-            if not pair["paired"] or pair["apex"] != data["files"][0]["sha256"]:
-                fail("aosp-adbd: policy CAPEX or embedded manifest APEX pin mismatch")
+                fail("aosp-adbd: invalid APEX: " + str(exc))
+            if not result["standalone_match"] or result["apex"] != data["files"][0]["sha256"]:
+                fail("aosp-adbd: standalone APEX pin mismatch")
             return
 
         for record in data["files"]:

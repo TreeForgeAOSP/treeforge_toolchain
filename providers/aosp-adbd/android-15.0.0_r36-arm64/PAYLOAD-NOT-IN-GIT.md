@@ -3,7 +3,15 @@
 Provider: `aosp-adbd`
 Release: `android-15.0.0_r36-arm64`
 
-Canonical payload:
+Revision 2 archive payload (relative to payload/):
+
+    apex/com.android.adbd.apex
+
+The standalone APEX is pinned by manifest.json files[0].sha256. Its Android
+install target is not its archive path. A standalone match does not prove
+any relationship to the historical compressed container below.
+
+Historical CAPEX reference (not the revision 2 archive payload):
 
     rootfs/system/apex/com.android.adbd.capex
 

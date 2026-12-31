@@ -107,6 +107,7 @@ def compare(raw, outer, expected):
     row["manifest_match"] = row["apex"] == expected[1]
     row["policy_match"] = row.get("capex") == expected[0]
     row["paired"] = row["manifest_match"] and row["policy_match"]
+    row["standalone_match"] = not outer and row["manifest_match"]
     return row
 
 
@@ -117,19 +118,17 @@ def installed(base):
 
 
 def select(root, base):
-    # Never choose an intermediate, a raw APEX or the first recursive hit.
+    # Revision 2 ships the standalone APEX. Never reinterpret the install
+    # path as the archive path, or silently extract a different container.
     expected = pins(root)
-    matches = []
     for path in installed(base):
-        if path.name != CAPEX or not path.exists():
+        if path.name != APEX or not path.exists():
             continue
         require(path.resolve(strict=True) == path and path.is_file()
-                and path.stat().st_size <= LIMIT, "unsafe installed CAPEX")
-        row = compare(path.read_bytes(), True, expected)
-        if row["paired"]:
-            matches.append(path)
-    require(matches, "no installed CAPEX matches both tracked identities; run ./scripts/release --audit-adbd")
-    return matches[0]  # Every accepted copy has the same pinned outer digest.
+                and path.stat().st_size <= LIMIT, "unsafe installed APEX")
+        if compare(path.read_bytes(), False, expected)["standalone_match"]:
+            return path
+    raise ValueError("no installed APEX matches revision 2; run ./scripts/release --audit-adbd")
 
 
 def self_test():
@@ -146,7 +145,11 @@ def self_test():
     outer = container(inner)
     matched = (sha(outer), sha(inner))
     require(compare(outer, True, matched)["paired"], "fixture pair rejected")
-    require(not compare(inner, False, matched)["paired"], "raw APEX accepted")
+    require(not compare(inner, False, matched)["paired"], "raw APEX accepted as CAPEX")
+    require(compare(inner, False, matched)["standalone_match"], "standalone APEX rejected")
+    require(not compare(outer, True, matched)["standalone_match"], "CAPEX accepted as standalone")
+    require(not compare(inner, False, (sha(inner), sha(outer)))["standalone_match"],
+            "wrong standalone pin accepted")
     for pair in ((sha(inner), sha(inner)), (sha(outer), sha(outer))):
         require(not compare(outer, True, pair)["paired"], "fixture pin mismatch accepted")
     for raw in (inner, container(inner, key=b"other"), container(inner, version=2),
@@ -176,17 +179,22 @@ def audit(root, extra):
         for folder in (home, home / "payload"):
             for rel in ("apex", "rootfs/system/apex"):
                 paths.extend(folder / rel / name for name in (APEX, CAPEX))
+    if extra:
+        paths = []  # Audit only the supplied artifacts, not unrelated product builds.
     for arg in extra:
         path = Path(arg).expanduser().resolve(strict=True)
         paths.extend(installed(path) if path.is_dir() else [path])
     rows = []
-    def report(label, raw, outer):
+    def report(label, raw, outer, member=None):
         try:
             result = compare(raw, outer, expected)
         except (ValueError, zipfile.BadZipFile, RuntimeError, EOFError) as exc:
             print("ADBD_REJECTED=" + label, "SHA256=" + sha(raw), str(exc))
             rows.append(dict(paired=False))
             return
+        if member is not None:
+            wanted = "rootfs/system/apex/" + CAPEX if outer else "apex/" + APEX
+            require(member == PROVIDER + "/payload/" + wanted, "unexpected provider path: " + member)
         rows.append(result)
         print("ADBD_ARTIFACT=" + label, json.dumps(result, sort_keys=True))
     for path in dict.fromkeys(paths):
@@ -204,14 +212,16 @@ def audit(root, extra):
                     require(item.isfile() and item.name not in seen and 0 < item.size <= LIMIT,
                             "invalid archive member")
                     seen.add(item.name)
-                    report(str(path) + ":" + item.name, stream.extractfile(item).read(), leaf == CAPEX)
-            require(seen, "no adbd container in archive")
+                    report(str(path) + ":" + item.name, stream.extractfile(item).read(), leaf == CAPEX,
+                           item.name)
+            require(len(seen) == 1, "expected exactly one adbd container in archive")
         else:
             require(path.suffix in (".capex", ".apex") and path.stat().st_size <= LIMIT,
                     "expected an APEX, CAPEX or provider tar.xz")
             report(str(path), path.read_bytes(), path.suffix == ".capex")
-    print(f"ADBD_AUDIT FILES={len(rows)} PAIRED={sum(r['paired'] for r in rows)} "
+    standalone = sum(bool(r.get("standalone_match")) for r in rows)
+    print(f"ADBD_AUDIT FILES={len(rows)} STANDALONE_MATCHES={standalone} PAIRED={sum(r['paired'] for r in rows)} "
           "SIGNATURES=NOT_CHECKED RELEASE_ELIGIBLE=NO")
     if not rows:
         print("No retained artifacts found. Supply --adbd-input FILE or an Android OUT_DIR.")
-    return any(r["paired"] for r in rows)
+    return bool(rows) and all(r["paired"] or r.get("standalone_match", False) for r in rows)
