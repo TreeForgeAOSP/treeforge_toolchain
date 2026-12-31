@@ -32,6 +32,36 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
     git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     git_env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
 
+    workspace = Path(os.environ.get("TREEFORGE_ROOT") or root.parent / "treeforge")
+    checkout = Path(os.environ.get("TREEFORGE_AOSP_SOURCE") or workspace / "aosp").expanduser().resolve()
+    repositories, missing_projects = {}, {}
+
+    def local_reference(project, upstream, revision):
+        if project in repositories:
+            return repositories[project]
+        for name in (project, upstream):
+            need(re.fullmatch(r"[A-Za-z0-9_+./-]+", name) and
+                 all(p not in ("", ".", "..") for p in name.split("/")), "unsafe project pin")
+        cache = root / "out/reference-git" / (project + ".git")
+        need(cache.resolve() == cache, "linked reference cache")
+        candidates = [cache]
+        for tree in (platform, checkout):
+            candidates.extend((tree / project / ".git",
+                               tree / ".repo/projects" / (project + ".git"),
+                               tree / ".repo/project-objects" / (upstream + ".git")))
+        # Use only the locked commit, never the enclosing SS HEAD or worktree.
+        for candidate in candidates:
+            if not candidate.exists():
+                continue
+            test = subprocess.run(["git", "--git-dir", str(candidate), "cat-file", "-t", revision],
+                                  capture_output=True, env=git_env)
+            if test.returncode == 0 and test.stdout.strip() == b"commit":
+                repositories[project] = candidate
+                return candidate
+        repositories[project] = None
+        missing_projects[project] = dict(upstream=upstream, revision=revision)
+        return None
+
     def document(rel, key, inputs, notice=False):
         # SS records AOSP-relative terms but uses a per-plan alias in InputSHA256.
         need(isinstance(rel, str) and rel and not Path(rel).is_absolute() and
@@ -59,9 +89,8 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
                 revision = pin["revision"]
                 need(re.fullmatch("[a-f0-9]{40}", revision), "bad project pin")
                 record.update(revision=revision, upstream=pin["name"], status="no_local_reference")
-                repo = root / "out/reference-git" / (project + ".git")
-                if repo.is_dir():
-                    need(repo.resolve() == repo, "linked reference repository")
+                repo = local_reference(project, pin["name"], revision)
+                if repo is not None:
                     spec = revision + ":" + Path(rel).relative_to(project).as_posix()
                     result = subprocess.run(["git", "--git-dir", str(repo), "rev-parse", "--verify", spec],
                                             capture_output=True, env=git_env)
@@ -160,12 +189,39 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
                 inventory.append(dict(role=role, module=m["Name"], kind=m["Kind"], blueprint=bp,
                                       static=m.get("Static"), whole_static=m.get("WholeStatic"),
                                       shared=m.get("Shared"), runtime=m.get("Runtime"), licenses=licenses, gaps=sorted(set(gaps))))
+        special = {}
         for item in runtime_inputs[provider]["Artifacts"]:
             if item["Image"] == "toolchain":
+                rel = item["BuildOutput"]
+                need(item["Path"] == "lib64/libc++.so" and item["SONAME"] == "libc++.so" and
+                     item["Producer"] == "link-bound Android C++ runtime" and
+                     re.fullmatch(r"prebuilts/clang/host/linux-x86/clang-r[0-9]+[a-z]?"
+                                  r"/android_libc\+\+/platform/aarch64/lib/libc\+\+\.so", rel),
+                     "unexpected SS prebuilt runtime")
+                # A link-bound prebuilt is not a compiler action output. Compare
+                # its source bytes with the manifest and separately check Git.
+                source = document(rel, rel, {rel: item["SHA256"]})
+                references[rel] = source
+                special[item["Path"]] = dict(kind="link_bound_prebuilt", source=source,
+                                             manifest_sha256=item["SHA256"])
+                print("SS_CXX_SOURCE=" + provider, "BYTES=" +
+                      ("MATCH" if source.get("sha256") else "UNAVAILABLE"), "PIN=" + source["status"])
+                if source["status"] != "pinned_blob":
+                    reasons["prebuilt: " + source["status"]] += 1
                 missing_outputs.append(item["Path"])
                 continue
             lane = report["Plans"][0 if item["Path"] == "bin/linker64" else 1]
             matched = (lane.get("OutputSHA256") or {}).get(item["BuildOutput"])
+            if item["Path"] == "bin/linker64":
+                # publishInterpreter prefixes symbols after the action snapshot.
+                # An intermediate digest cannot attest the final exported bytes.
+                before = item["BuildOutput"] + ".unprefixed"
+                original = (lane.get("OutputSHA256") or {}).get(before)
+                special[item["Path"]] = dict(kind="interpreter", producer=item["Producer"],
+                    intermediate=before, intermediate_sha256=original, final_action_sha256=matched,
+                    manifest_sha256=item["SHA256"])
+                print("SS_LINKER_SOURCE=" + provider, "INTERMEDIATE=" + ("YES" if original else "NO"),
+                      "FINAL_ACTION=" + ("YES" if matched else "NO"))
             if matched is None:
                 missing_outputs.append(item["Path"])
             else:
@@ -174,7 +230,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
         proof = dict(schema="treeforge.ss.license-inputs.v1", provider=provider,
                      evidence_sha256=summary["sha256"], manifest_sha256=report["ManifestSHA256"],
                      limitations=report["Limitations"], release_selections=choices, modules=inventory,
-                     files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
+                     special_outputs=special, files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
                      outputs_without_action_digest=missing_outputs, gap_counts=dict(reasons),
                      release_eligible=False, policy_clearance=False)
         digest = write(out / (provider + ".json"), proof)
@@ -190,6 +246,9 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs):
     conflicts = [{"role": role, "flag": key, "values": dict(groups)}
                  for (role, key), groups in sorted(selections.items()) if len(groups) > 1]
     print(f"SS_RELEASE_SELECTIONS={len(selections)} CONFLICTS={len(conflicts)}")
+    print("SS_MISSING_REFERENCES=" + str(len(missing_projects)),
+          "PROJECTS=" + ",".join(sorted(missing_projects)))
     write(out / "index.json", dict(providers=results, selection_conflicts=conflicts,
+          missing_projects=missing_projects,
           release_eligible=False, policy_clearance=False))
     return results, conflicts
