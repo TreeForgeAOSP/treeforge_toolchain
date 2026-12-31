@@ -115,16 +115,9 @@ if args.ss_candidates:
                           "fec-relink-*/export-*/runtime/manifest.json", 1)
         single("TREEFORGE_SS_AIDL_CACHE", modified.parent / "cache",
                "**/ssaidl_android_hardware_boot_V1_ndk_archive.json", 0)
-        # Discovery only: never add an unreviewed host text to an archive.
-        import hashlib
-        for license_id in ("MPL-1.1", "GPL-2", "LGPL-2.1"):
-            path = Path("/usr/share/common-licenses") / license_id
-            if path.is_file() and path.resolve() == path and path.stat().st_size <= 131072:
-                raw = path.read_bytes()
-                print(f"SS_LOCAL_LICENSE={license_id} SIZE={len(raw)} "
-                      f"SHA256={hashlib.sha256(raw).hexdigest()} INCLUDED=NO", flush=True)
-            else:
-                print(f"SS_LOCAL_LICENSE={license_id} UNAVAILABLE", flush=True)
+        os.environ.setdefault("TREEFORGE_NSPR_TEXT_DIR", "/usr/share/common-licenses")
+        if not os.environ["TREEFORGE_NSPR_TEXT_DIR"]:
+            parser.error("--review-evidence needs an NSPR license text directory")
     command = [str(ROOT / "scripts/package"), "--ss-candidates"]
     if args.fetch_reference:
         command.append("--fetch-reference")

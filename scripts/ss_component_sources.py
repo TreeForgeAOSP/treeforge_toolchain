@@ -137,6 +137,41 @@ def generated(package, doc):
     return result
 
 
+# Reference copies only. The upstream notice preserves the alternatives,
+# including the later-version options; this is not a license election.
+NSPR_TEXTS = {
+    "MPL-1.1": (25755, "f849fc26a7a99981611a3a370e83078deb617d12a45776d6c4cada4d338be469"),
+    "GPL-2": (17984, "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6"),
+    "LGPL-2.1": (26419, "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"),
+}
+
+
+def nspr_references(package, chunks):
+    directory = os.environ.get("TREEFORGE_NSPR_TEXT_DIR")
+    if not directory:
+        return {}
+    root = Path(directory)
+    need(root.is_absolute() and root.resolve(strict=True) == root and root.is_dir(),
+         "invalid NSPR reference directory")
+    dest = package / "ss/component-review/nspr-licenses"
+    dest.mkdir(parents=True, exist_ok=False)
+    refs = {}
+    for leaf, (size, expected) in NSPR_TEXTS.items():
+        src = root / leaf
+        need(src.is_file() and src.resolve(strict=True) == src and src.stat().st_size == size,
+             "missing or unexpected NSPR reference: " + leaf)
+        data = src.read_bytes()
+        need(sha(data) == expected, "NSPR reference digest mismatch: " + leaf)
+        dst = dest / (leaf + ".txt")
+        dst.write_bytes(data)
+        need(digest(dst) == expected, "archived NSPR reference drift: " + leaf)
+        refs[leaf] = dict(path=dst.relative_to(package).as_posix(), sha256=expected, size=size)
+    chunks.append(b"\nNSPR prtime.cc and prtime.h: see ss/component-review/nspr-licenses/ "
+                  b"for reference texts of the alternatives in the upstream notices. "
+                  b"No license selected by this review.\n")
+    return refs
+
+
 def package_sources(work, package, name, doc, chunks):
     records = doc["component_sources"]
     additions = {}
@@ -162,6 +197,7 @@ def package_sources(work, package, name, doc, chunks):
         additions[rel] = sha(body)
         chunks.extend([b"\n" + b"=" * 72 + b"\n", rel.encode() + b"\n\n", body, b"\n"])
     nspr = {}
+    references = {}
     if CHROME + "nspr/prtime.cc" in records:
         for leaf in ("prtime.cc", "prtime.h", "LICENSE"):
             rel = CHROME + "nspr/" + leaf
@@ -170,7 +206,8 @@ def package_sources(work, package, name, doc, chunks):
                  b"MPL 1.1/GPL 2.0/LGPL 2.1" in body and
                  b"END LICENSE BLOCK" in body, "NSPR alternative notice drift: " + leaf)
             nspr[leaf] = records[rel]["sha256"]
-        print(f"SS_NSPR={name} NOTICE_BLOCKS={len(nspr)} LICENSE_SELECTED=NO")
+        references = nspr_references(package, chunks)
+        print(f"SS_NSPR={name} NOTICE_BLOCKS={len(nspr)} REFERENCE_TEXTS={len(references)} LICENSE_SELECTED=NO")
     outputs = generated(package, doc)
     if outputs:
         mapped = [f for group in outputs.values() for f in group["files"].values()]
@@ -183,5 +220,6 @@ def package_sources(work, package, name, doc, chunks):
           f"AIDL_GROUPS={len(outputs)} GENERATED={count} APACHE_HEADERS={headers}")
     return dict(source_files=records, extra_notice_sha256=additions, generated=outputs,
                 scope="selected compile units, supporting materials and interface inputs; not a full build tree",
+                nspr_reference_texts=references,
                 nspr_notice_blocks=nspr, nspr_license_selected=False,
                 policy_clearance=False, release_eligible=False)
