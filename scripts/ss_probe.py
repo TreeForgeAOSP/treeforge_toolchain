@@ -255,7 +255,7 @@ def probe(ss, kind, names, results, host_source=None, *, restage_on_failure=Fals
             if names[0] in NATIVE:
                 flags.extend(["--native-product", "aosp_tangorpro-bp1a-userdebug"])
             if not build_only:
-                flags.extend(["--export-bin", str(out)])
+                flags.extend(["--export-bin", str(out), "--export-strip", "production"])
         rc = subprocess.run(["sh", "ss.sh", "build", *flags, *targets], cwd=ss).returncode
         if rc < 0 or rc in (130, 143):
             raise SystemExit("SS audit interrupted")

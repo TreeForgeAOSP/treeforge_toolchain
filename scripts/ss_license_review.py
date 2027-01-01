@@ -200,7 +200,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
         need(sha(raw) == summary["sha256"], "diagnostic changed: " + provider)
         report = json.loads(raw)
         del raw
-        need(report["ReleaseReady"] is False and report["Version"] == 1 and
+        need(report["ReleaseReady"] is False and report["Version"] == 2 and
              report["ManifestSHA256"] == sha((path.parent / "manifest.json").read_bytes()),
              "unbound runtime evidence: " + provider)
         inventory, references, notices, unresolved, missing_outputs = [], {}, set(), {}, []
@@ -384,7 +384,15 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
             print("SS_LLVM_TERMS=" + provider, "ROLE=" + lane, "SOURCES=" + str(len(evidence["observed"])),
                   "VERIFIED=" + str(len(evidence["verified"])), "COMPLETE=" + str(evidence["complete"]))
         special = {}
-        for item in runtime_inputs[provider]["Artifacts"]:
+        artifacts = runtime_inputs[provider]["Artifacts"]
+        need(report.get("Distribution") == [a["Distribution"] for a in artifacts],
+             "strip receipt drift: " + provider)
+        for item in artifacts:
+            receipt = item["Distribution"]
+            original_pin = receipt["PreStripSHA256"]
+            need(receipt["Path"] == item["Path"] and receipt["BuildOutput"] == item["BuildOutput"]
+                 and receipt["PostStripSHA256"] == item["SHA256"]
+                 and re.fullmatch("[a-f0-9]{64}", original_pin), "invalid distribution chain")
             if item["Image"] == "toolchain":
                 rel = item["BuildOutput"]
                 need(item["Path"] == "lib64/libc++.so" and item["SONAME"] == "libc++.so" and
@@ -394,7 +402,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                      "unexpected SS prebuilt runtime")
                 # A link-bound prebuilt is not a compiler action output. Compare
                 # its source bytes with the manifest and separately check Git.
-                source = document(rel, rel, {rel: item["SHA256"]})
+                source = document(rel, rel, {rel: original_pin})
                 references[rel] = source
                 special[item["Path"]] = dict(kind="link_bound_prebuilt", source=source,
                                              manifest_sha256=item["SHA256"])
@@ -427,7 +435,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                      action["Outputs"] == [dst] and action.get("Arguments") == args and
                      all(re.fullmatch("[a-f0-9]{64}", x) for x in (tool, bundle)) and
                      action["ArgumentsSHA256"] == vector(args) and action["EnvironmentSHA256"] == vector(env) and
-                     action["FlagSHA256"] == [sha(x.encode()) for x in args] and matched == item["SHA256"],
+                     action["FlagSHA256"] == [sha(x.encode()) for x in args] and matched == original_pin,
                      "invalid linker prefix evidence: " + provider)
                 special[item["Path"]] = dict(kind="interpreter", producer=item["Producer"],
                     prefix_action=action,
@@ -438,7 +446,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
             if matched is None:
                 missing_outputs.append(item["Path"])
             else:
-                need(matched == item["SHA256"], "output drift: " + item["Path"])
+                need(matched == original_pin, "pre-strip output drift: " + item["Path"])
         states.update(x["status"] for x in references.values())
         from ss_component_sources import collect as component_sources
         components = component_sources(distribution, upstream, platform, work, provider)
@@ -449,7 +457,7 @@ def audit(root, ss, work, pins, diagnostics, runtime_inputs, *, fetch_reference=
                      supplemental_counts=dict(ownership), missing_upstream_owners=sorted(uncovered),
                      input_review=input_review, llvm_sources=llvm_sources, aidl_generator=generator,
                      distribution=distribution, fec_source=fec_source,
-                     special_outputs=special, files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
+                     strip_receipts=report["Distribution"], special_outputs=special, files=references, notice_objects=sorted(notices), unresolved_inputs=unresolved,
                      outputs_without_action_digest=sorted(set(missing_outputs) | {
                          k for k, v in special.items() if v["kind"] == "link_bound_prebuilt"}),
                      unbound_outputs=missing_outputs, gap_counts=dict(reasons),

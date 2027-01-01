@@ -45,7 +45,7 @@ def main():
     out.mkdir(mode=0o700)
     subprocess.run(["sh", "ss.sh", "build", "--standalone", "--arch", "arm64", "--api", "35",
                     "--native-product", kit["profile"], "--export-runtime", str(out),
-                    "--runtime-evidence", "fastbootd"], cwd=ss, check=True)
+                    "--export-strip", "production", "--runtime-evidence", "fastbootd"], cwd=ss, check=True)
     verify_export(out / "runtime", kit, changed)
 
 
@@ -61,7 +61,12 @@ def verify_export(rt, kit, changed):
     item = items[0]
     actual = sha(rt / item["Path"])
     plans = [x for x in proof["Plans"] if x["Role"] == "executable"]
-    check(len(plans) == 1 and actual == item["SHA256"] == plans[0]["OutputSHA256"][item["BuildOutput"]],
+    receipt = item["Distribution"]
+    check(doc["Version"] == 3 and proof["Version"] == 2 and len(plans) == 1
+          and [r for r in proof["Distribution"] if r["Path"] == item["Path"]] == [receipt]
+          and receipt["BuildOutput"] == item["BuildOutput"]
+          and actual == item["SHA256"] == receipt["PostStripSHA256"]
+          and receipt["PreStripSHA256"] == plans[0]["OutputSHA256"][item["BuildOutput"]],
           "unbound libfec output")
     plan = plans[0]
     producers = {}

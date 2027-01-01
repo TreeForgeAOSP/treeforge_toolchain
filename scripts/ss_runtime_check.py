@@ -25,7 +25,7 @@ def check_evidence(folder, manifest, doc):
     need(path.is_file() and path.resolve(strict=True) == path and
          0 < path.stat().st_size <= 512 * 1024 * 1024, "missing or unsafe SS runtime evidence")
     report = json.loads(path.read_bytes())
-    need(report.get("Version") == 1 and report.get("ManifestSHA256") == digest(manifest)
+    need(report.get("Version") == 2 and report.get("ManifestSHA256") == digest(manifest)
          and report.get("ReleaseReady") is False and report.get("Limitations"),
          "unbound SS diagnostic evidence")
     plans = report["Plans"]
@@ -40,15 +40,41 @@ def check_evidence(folder, manifest, doc):
             module_gaps=sum(bool(m["Terms"].get("Gaps")) for m in modules),
             unresolved_inputs=len(plan.get("UnresolvedInputs") or []),
             unavailable_outputs=len(plan.get("UnavailableOutputs") or []))
-    bound = 0
-    for item in doc["Artifacts"]:
+    bound = before = after = 0
+    receipts = report.get("Distribution")
+    need(isinstance(receipts, list) and len(receipts) == len(doc["Artifacts"]),
+         "missing production distribution evidence")
+    for item, rec in zip(doc["Artifacts"], receipts):
+        rel = item["Path"]
+        need(isinstance(rec, dict) and rec == item["Distribution"] and rec["Path"] == rel
+             and rec["BuildOutput"] == item["BuildOutput"] and not rec.get("DebugPath")
+             and re.fullmatch("[0-9a-f]{64}", rec["PreStripSHA256"])
+             and rec["PostStripSHA256"] == item["SHA256"]
+             and rec["OriginalBytes"] >= 64 and rec["DistributedBytes"] >= 64,
+             "invalid production receipt: " + rel)
+        policy = rec["Policy"]
+        need(policy in ("none", "unneeded", "keep_symbols", "keep_symbols_and_debug_frame"),
+             "unknown strip policy: " + rel)
+        if rel == "bin/linker64":
+            need(policy in ("keep_symbols", "keep_symbols_and_debug_frame"),
+                 "Bionic linker must retain symbols")
+        if rec.get("Tool"):
+            need(policy != "none" and rec["Tool"] == (
+                 "llvm-strip" if policy == "unneeded" else "llvm-objcopy")
+                 and rec.get("Arguments") and all(re.fullmatch("[0-9a-f]{64}", rec[k])
+                 for k in ("ToolSHA256", "BundleSHA256")), "unbound strip tool: " + rel)
+        else:
+            need(policy != "unneeded" and rec["PreStripSHA256"] == item["SHA256"]
+                 and rec["OriginalBytes"] == rec["DistributedBytes"], "unexplained change: " + rel)
+        before += rec["OriginalBytes"]
+        after += rec["DistributedBytes"]
         if item["Image"] == "toolchain":
             continue
-        plan = plans[0 if item["Path"] == "bin/linker64" else 1]
+        plan = plans[0 if rel == "bin/linker64" else 1]
         observed = (plan.get("OutputSHA256") or {}).get(item["BuildOutput"])
-        if observed is not None:
-            need(observed == item["SHA256"], "SS evidence output drift: " + item["Path"])
-            bound += 1
+        need(observed == rec["PreStripSHA256"], "SS pre-strip output drift: " + rel)
+        bound += 1
+    print(f"SS_PRODUCTION_RECEIPTS={len(receipts)} BEFORE={before} AFTER={after}", flush=True)
     return dict(sha256=digest(path), plans=counts, matched_outputs=bound,
                 artifacts=len(doc["Artifacts"]), release_ready=False)
 
@@ -57,7 +83,7 @@ def verify(folder, name, selection):
     manifest = folder / "manifest.json"
     need(manifest.resolve(strict=True) == manifest and manifest.stat().st_size <= 1048576, "manifest path")
     doc = json.loads(manifest.read_bytes())
-    need(doc["Version"] == 2 and doc["API"] == 35 and doc["Arch"] == "arm64"
+    need(doc["Version"] == 3 and doc["API"] == 35 and doc["Arch"] == "arm64"
          and doc["Target"] == name and doc["Selection"] == selection
          and doc["Image"] == "recovery" and doc["InterpreterModule"] == "linker.recovery"
          and isinstance(doc["InterpreterProfile"], str) and doc["InterpreterProfile"], "Recovery identity")
@@ -86,6 +112,7 @@ def verify(folder, name, selection):
                  "wrong variant: " + rel)
         path = folder / rel
         need(path.resolve(strict=True) == path and inspect(path, 183) == item["SHA256"], "ELF drift: " + rel)
+        need(path.stat().st_size == item["Distribution"]["DistributedBytes"], "size drift: " + rel)
         if not key or loader:
             need(os.access(path, os.X_OK), "not executable: " + rel)
         info = subprocess.check_output(["readelf", "-W", "-l", "-d", str(path)],
@@ -136,7 +163,7 @@ def main(root, targets):
             try:
                 with tempfile.TemporaryDirectory(dir=base) as tmp:
                     out = Path(tmp)
-                    flags = ["--standalone", "--arch", "arm64", "--api", "35", "--export-runtime", str(out), "--runtime-evidence"]
+                    flags = ["--standalone", "--arch", "arm64", "--api", "35", "--export-runtime", str(out), "--export-strip", "production", "--runtime-evidence"]
                     with tempfile.TemporaryDirectory(prefix="tf_ss_provider_", dir=sources) as work:
                         work = Path(work)
                         if selection == "native":

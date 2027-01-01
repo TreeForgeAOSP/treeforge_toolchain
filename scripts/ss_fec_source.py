@@ -51,7 +51,8 @@ def collect(provider, work, ss, plan, prefix, manifest, pins, local_reference, e
     item = artifacts[0]
     outputs = plan["OutputSHA256"]
     need(item["SONAME"] == "libfec.so" and item["Module"] == "libfec" and
-         outputs.get(item["BuildOutput"]) == item["SHA256"], "libfec output not bound")
+         outputs.get(item["BuildOutput"]) == item["Distribution"]["PreStripSHA256"] and
+         item["Distribution"]["PostStripSHA256"] == item["SHA256"], "libfec output not bound")
     folder = work / "fec-review" / provider
     files = {}
     for rel in selected_files(pins, local_reference, env):

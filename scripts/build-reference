@@ -238,7 +238,8 @@ try:
             exe = payload / APEX
         else:
             flags = ["--standalone", "--arch", "arm64", "--api", "35",
-                     "--native-product", PROFILE, "--export-runtime" if closure else "--export-bin", payload]
+                     "--native-product", PROFILE, "--export-runtime" if closure else "--export-bin", payload,
+                     "--export-strip", "production"]
             exe = payload / name
         if closure:
             flags.append("--runtime-evidence")
