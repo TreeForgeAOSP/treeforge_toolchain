@@ -2963,12 +2963,14 @@ def ss_candidates(work, ss, rows, *, fetch_reference=False):
                     review["loader"]["replaces_path"] = "rootfs/system/lib64/ld-android.so"
                 print("SS_LOADER_VERIFIED=" + name + " SONAME=ld-android.so")
             if apex:
-                review["apex_evidence"] = verified
-                review["blockers"].extend(["independent_apk_and_avb_signature_review",
-                                           "validate_apex_activation_and_consumer_pins"])
+                from ss_apex_signatures import verify_signatures
+                signed = verify_signatures(ROOT, ss / "sources/aosp", container, receipt_path, verified)
+                need(signed["apex"] == actual["apex/com.android.adbd.apex"], "signed APEX changed")
+                review["apex_evidence"] = signed
+                review["blockers"].append("validate_apex_activation_and_consumer_pins")
                 print("SS_APEX_CANDIDATE=PASS VERSION=" + str(verified["version"]),
                       "HISTORICAL_MATCH=" + ("YES" if actual == old else "NO"),
-                      "INDEPENDENT_SIGNATURE_CHECK=NO")
+                      "INDEPENDENT_SIGNATURE_CHECK=PASS APK_V2=PASS AVB=PASS HASHTREE=PASS")
             elif kind == "runtime":
                 runtime_evidence(p, package, contract, actual, review)
             json_write(package / "ss/consumer-review.json", review)

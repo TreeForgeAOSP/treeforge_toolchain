@@ -147,6 +147,8 @@ def main() -> int:
         ),
     )
 
+    parser.add_argument("--ensure", action="store_true",
+                        help="Reuse a pinned JAR; refuse to replace an existing installation")
     args = parser.parse_args()
 
     java = shutil.which("java")
@@ -205,6 +207,15 @@ def main() -> int:
         .expanduser()
         .resolve()
     )
+
+    if args.ensure and args.output.expanduser().absolute() != output:
+        fail("refusing redirected apksigner output")
+    if args.ensure and output.exists():
+        existing = output / "lib/apksigner.jar"
+        if not existing.is_file() or existing.resolve() != existing or sha256(existing) != jar_sha:
+            fail("existing apksigner JAR missing, linked or changed; not replacing it")
+        print("APKSIGNER_JAR=PIN_VERIFIED")
+        return 0
 
     output.parent.mkdir(
         parents=True,
@@ -363,6 +374,8 @@ def main() -> int:
             )
 
         if output.exists():
+            if args.ensure:
+                fail("apksigner output appeared during materialization")
             shutil.rmtree(output)
 
         realized.rename(output)
