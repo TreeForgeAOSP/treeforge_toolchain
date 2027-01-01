@@ -13,8 +13,8 @@ NAME = "treeforge-bootstrap-adbd"
 PARTITION = 8388608
 
 
-def short_help_trial(root, tmp, tree):
-    """Change only BusyBox verbose usage in the disposable test tree."""
+def busybox_trial(root, tmp, tree, *, short_help, lto):
+    """Build only in scratch; retain all applet and feature selections."""
     import os
     import tarfile
     from ss_probe import inspect
@@ -34,7 +34,17 @@ def short_help_trial(root, tmp, tree):
         tf.extractall(tmp / "busybox-source", filter="data")
     work = tmp / "busybox-source/busybox-1.36.1"
     cfg = work / ".config"
-    cfg.write_text(baseline.replace(setting, "# CONFIG_FEATURE_VERBOSE_USAGE is not set"))
+    requested = baseline
+    if short_help:
+        requested = requested.replace(setting, "# CONFIG_FEATURE_VERBOSE_USAGE is not set")
+    if lto:
+        # Keep ordinary object code for BusyBox's archive and intermediate link steps.
+        for field, flags in (("CONFIG_EXTRA_CFLAGS", "-Os -flto=4 -ffat-lto-objects"),
+                             ("CONFIG_EXTRA_LDFLAGS", "-Os -flto=4")):
+            old = field + '=""'
+            check(requested.splitlines().count(old) == 1, "unexpected setting: " + field)
+            requested = requested.replace(old, field + '="' + flags + '"')
+    cfg.write_text(requested)
     cross = root / "out/toolchains/aarch64-linux-musl/bin/aarch64-linux-musl-"
     env = dict(os.environ, KCONFIG_NOTIMESTAMP="1", TZ="UTC", LC_ALL="C", LANG="C",
                SOURCE_DATE_EPOCH=regular(source / "source-date-epoch").read_text().strip())
@@ -48,19 +58,33 @@ def short_help_trial(root, tmp, tree):
 
     make("oldconfig")
     make("-j" + str(min(12, os.cpu_count() or 1)))
-    check(settings(cfg.read_text()) == settings(baseline) - {setting},
-          "BusyBox trial changed settings beyond verbose help")
+    check(settings(cfg.read_text()) == settings(requested),
+          "BusyBox trial changed settings outside the requested variant")
     result = regular(work / "busybox")
     sha = inspect(result, 183)
     info = subprocess.check_output(["readelf", "-W", "-l", "-d", result], text=True, env=env)
     check("INTERP" not in info and "(NEEDED)" not in info, "expected static BusyBox")
-    print(f"SHORT_HELP_TRIAL=YES OLD={binary.stat().st_size} NEW={result.stat().st_size} SHA256={sha}")
+    print(f"BUSYBOX_LTO={lto} SHORT_HELP={short_help} OLD={binary.stat().st_size} NEW={result.stat().st_size} SHA256={sha}")
     shutil.copyfile(result, binary)
     check(digest(binary) == sha, "trial BusyBox copy drift")
 
 
 def measure(root, key, pin, trial=None):
-    check(trial in (None, "--short-help"), "unknown fit variant")
+    variants = ("baseline", "dispatcher", "busybox", "both", "both-short")
+    if trial == "--size-matrix":
+        # Fresh interpreters keep imported Bootstrap paths private to each run.
+        failed = []
+        for name in variants:
+            print(f"SS_SIZE_START={name}", flush=True)
+            result = subprocess.run([sys.executable, "-B", __file__, str(root), key, pin, name])
+            if result.returncode < 0 or result.returncode in (130, 143):
+                raise SystemExit("size trial interrupted")
+            if result.returncode:
+                failed.append(name)
+        check(not failed, "incomplete size trials: " + ", ".join(failed))
+        print("SS_SIZE_MATRIX=MEASURED ONLY; NO PROMOTION OR DEVICE WRITES")
+        return
+    check(trial in (None, "--short-help", *variants), "unknown fit variant")
     check(re.fullmatch("[0-9a-f]{32}", key) and re.fullmatch("[0-9a-f]{64}", pin),
           "expected candidate ID and candidate-index SHA256")
     base = root / "out/ss-package-preview" / key
@@ -88,6 +112,14 @@ def measure(root, key, pin, trial=None):
             dst = scratch / leaf
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(regular(bootstrap / leaf), dst)
+        if trial in ("dispatcher", "both", "both-short"):
+            # Edit the disposable source only, before importing it. Do not
+            # change the build flags of helpers with independently pinned hashes.
+            dispatcher = regular(scratch / "src/treeforge_bootstrap/dispatcher.py")
+            code = dispatcher.read_text()
+            anchor = '            "-Wl,--gc-sections",'
+            check(code.count(anchor) == 1, "dispatcher link command changed")
+            dispatcher.write_text(code.replace(anchor, anchor + '\n            "-flto=full", "-Wl,--icf=safe",'))
         sys.path[:0] = [str(scratch / "src"), str(workspace / "pixel_partitioner/src")]
         from treeforge_bootstrap import build, runtime, external_providers as providers
         from pixel_partitioner.providers import toolchain, treeforge_toolchain as direct
@@ -98,8 +130,9 @@ def measure(root, key, pin, trial=None):
         shutil.copyfile(regular(base / "assets" / archive.name), archive)
         check(digest(archive) == row["sha256"], "candidate archive changed")
         tree = providers._extract_payload(NAME, archive, {"asset": archive.name}, tmp / "extract")
-        if trial:
-            short_help_trial(root, tmp, tree)
+        if trial in ("--short-help", "busybox", "both", "both-short"):
+            busybox_trial(root, tmp, tree, short_help=trial in ("--short-help", "both-short"),
+                          lto=trial != "--short-help")
         tree_pin = providers.provider_tree_sha256(tree)
         check(providers._verify_runtime(NAME, tree, pins[0]), "wrong candidate daemon")
         build.configure_menu_provider_override(current("treeforge_bootstrap_menu"))
@@ -134,6 +167,12 @@ def measure(root, key, pin, trial=None):
         check(0 < maximum < PARTITION and packed > ramdisk.stat().st_size > 0, "invalid image dimensions")
         print(f"SS_BOOTSTRAP_TREE={tree_pin} SECOND_STRIP=NO RAMDISK={ramdisk.stat().st_size}")
         print(f"PACKED={packed} AVB_MAX={maximum} HEADROOM={maximum-packed}")
+        if trial in variants:
+            margin = maximum - packed
+            print(f"SS_SIZE_RESULT={trial} PACKED={packed} HEADROOM={margin} "
+                  f"FIT={'YES' if margin >= 0 else 'NO'} TARGET_256K={'YES' if margin >= 262144 else 'NO'} "
+                  "SIGNED=NO PROMOTED=NO DEVICE_WRITES=NO", flush=True)
+            return
         check(packed <= maximum, "candidate exceeds AVB size budget")
         label = "SS_SHORT_HELP_TRIAL" if trial else "SS_BOOTSTRAP_FIT"
         print(label + "=PASS SIGNED=NO PROMOTED=NO DEVICE_WRITES=NO")
