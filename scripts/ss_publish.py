@@ -12,7 +12,7 @@ import uuid
 
 from ss_migration_review import check, digest, read, regular, specs
 from ss_prepare_release import rehearse, write, ROUTES
-from ss_release_batch import git
+from ss_release_batch import SS_RELEASE, git
 
 REPO = "TreeForgeAOSP/treeforge_toolchain"
 API = "repos/" + REPO
@@ -41,7 +41,7 @@ def pages(path):
         page += 1
 
 
-def load_batch(root, folder, pin):
+def load_batch(root, folder, pin, *, verify_only=False):
     sums = folder / "SHA256SUMS"
     check(digest(sums) == pin, "unexpected batch checksum list")
     files = {}
@@ -62,11 +62,15 @@ def load_batch(root, folder, pin):
         check(re.fullmatch("[a-f0-9]{40}", batch[key]), "bad commit")
     git(root, "merge-base", "--is-ancestor", batch["source_commit"], batch["packaging_commit"])
     git(root, "merge-base", "--is-ancestor", batch["packaging_commit"], "HEAD")
+    release = SS_RELEASE
+    if verify_only and all(row["release_tag"] == name + "/android-15.0.0_r36-3"
+                           for name, row in batch["providers"].items()):
+        release = "android-15.0.0_r36-3"
     for name, row in batch["providers"].items():
         check(re.fullmatch("[a-z0-9_-]+", name) and row["provider"] == name
               and row["source_commit"] == batch["source_commit"]
               and row["packaging_commit"] == batch["packaging_commit"]
-              and row["release_tag"] == name + "/android-15.0.0_r36-3"
+              and row["release_tag"] == name + "/" + release
               and row["archive"] == name + "-" + row["release"] + ".tar.xz"
               and row["source_asset"] == name + "-source-notices.tar.gz", "wrong provider: " + name)
         hashes = {}
@@ -178,7 +182,7 @@ def publish(root, key, pin, verify_only=False):
     folder = root / "out" / ("ss-release-batch-" + key)
     with regular(folder / "SHA256SUMS").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        batch, migration = load_batch(root, folder, pin)
+        batch, migration = load_batch(root, folder, pin, verify_only=verify_only)
         assets = folder / "assets"
         print("SS_BATCH_LOCAL_HASHES=PASS STARTING_CONSUMER_REHEARSAL", flush=True)
         proof = consumer_preflight(root, assets, batch, migration)

@@ -15,6 +15,9 @@ from ss_migration_review import check, digest, read, regular, specs
 from ss_prepare_release import qualified, rehearse, write, ROUTES
 
 
+SS_RELEASE = "android-15.0.0_r36-4"
+
+
 def git(root, *args):
     return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=root, text=True).strip()
 
@@ -245,7 +248,8 @@ def stage(root, key, pin):
                 check(all(proof[k] is True for k in ("independent_signature_verification",
                       "apk_v2", "avb_signature", "hashtree")), "missing APEX verification")
             # Keep existing releases immutable. This is a proposed tag, not a reservation.
-            tag = name + "/" + api["ANDROID_RELEASE"] + "-3"
+            check(SS_RELEASE.rsplit("-", 1)[0] == api["ANDROID_RELEASE"], "SS release platform mismatch")
+            tag = name + "/" + SS_RELEASE
             check(not git(root, "tag", "--list", tag), "local tag already exists: " + tag)
             with tempfile.TemporaryDirectory(dir=work) as folder:
                 release = assemble(api, provider, base, prep, Path(folder) / stem, assets,
