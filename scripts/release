@@ -96,7 +96,20 @@ parser.add_argument("--qualify-ss", nargs=2, metavar=("RUN_ID", "INDEX_SHA256"),
                     help="Verify retained runtime kits and sandbox-test debugfs; no release or pin edits")
 parser.add_argument("--prepare-ss-release", nargs=2, metavar=("QUALIFICATION_ID", "SUMS_SHA256"),
                     help="Prepare local source and notice archives and rehearse consumers in Bubblewrap")
+parser.add_argument("--stage-ss-release", nargs=2, metavar=("PREPARATION_ID", "SUMS_SHA256"),
+                    help="Package isolated release assets, rehearse consumers and query GitHub tags (no publishing)")
 args = parser.parse_args()
+if args.stage_ss_release is not None:
+    if any(value for key, value in vars(args).items() if key != "stage_ss_release"):
+        parser.error("--stage-ss-release must be used alone")
+    import tarfile
+    from ss_release_batch import stage
+    try:
+        stage(ROOT, *args.stage_ss_release)
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError, tarfile.TarError,
+            subprocess.SubprocessError) as exc:
+        raise SystemExit("SS_BATCH=BLOCKED " + str(exc))
+    raise SystemExit(0)
 if args.prepare_ss_release is not None:
     if any(value for key, value in vars(args).items() if key != "prepare_ss_release"):
         parser.error("--prepare-ss-release must be used alone")
