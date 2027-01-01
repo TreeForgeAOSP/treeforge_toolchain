@@ -94,7 +94,20 @@ parser.add_argument("--review-migration", metavar="RUN_ID",
                     help="Read-only PP and Bootstrap pin comparison and distribution review of a retained SS run")
 parser.add_argument("--qualify-ss", nargs=2, metavar=("RUN_ID", "INDEX_SHA256"),
                     help="Verify retained runtime kits and sandbox-test debugfs; no release or pin edits")
+parser.add_argument("--prepare-ss-release", nargs=2, metavar=("QUALIFICATION_ID", "SUMS_SHA256"),
+                    help="Prepare local source and notice archives and rehearse consumers in Bubblewrap")
 args = parser.parse_args()
+if args.prepare_ss_release is not None:
+    if any(value for key, value in vars(args).items() if key != "prepare_ss_release"):
+        parser.error("--prepare-ss-release must be used alone")
+    import tarfile
+    from ss_prepare_release import prepare
+    try:
+        prepare(ROOT, *args.prepare_ss_release)
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError, tarfile.TarError,
+            subprocess.SubprocessError) as exc:
+        raise SystemExit("SS_RELEASE_PREP=BLOCKED " + str(exc))
+    raise SystemExit(0)
 if args.qualify_ss is not None:
     if any(value for key, value in vars(args).items() if key != "qualify_ss"):
         parser.error("--qualify-ss must be used alone")
