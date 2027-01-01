@@ -84,7 +84,7 @@ def companion(path, dest, name, kit, row):
     return dict(file=target.name, sha256=digest(target), members=files, complete_source_claim=False)
 
 
-def rehearse(root, assets, stage, plan):
+def rehearse(root, assets, stage, plan, *, expected_count=11):
     inputs = stage / "inputs"
     files = {}
     for repo, package, leaves in (
@@ -116,11 +116,17 @@ def rehearse(root, assets, stage, plan):
     check(run.returncode == 0, "consumer rehearsal failed: " + run.stderr[-1200:])
     expected = ["CONSUMER_REHEARSAL=PASS " + k + " " + name for name, row in plan.items()
                 for k in row["consumers"]]
-    check(len(expected) == 11 and sorted(expected) == sorted(
+    check(len(expected) == expected_count and sorted(expected) == sorted(
         line for line in run.stdout.splitlines() if line.startswith("CONSUMER_REHEARSAL=")),
         "incomplete consumer rehearsal")
-    return dict(sources=files, checks=sorted(expected), bootstrap_rebuild_required=True,
-                device_tested=False, live_pins_changed=False)
+    proof = dict(sources=files, checks=sorted(expected), bootstrap_rebuild_required=True,
+                 device_tested=False, live_pins_changed=False)
+    if expected_count == 10:
+        trees = [s.split("=", 1)[1] for s in run.stdout.splitlines()
+                 if s.startswith("BOOTSTRAP_TREE_SHA256=")]
+        check(len(trees) == 1, "expected one Bootstrap tree measurement")
+        proof["bootstrap_tree_sha256"] = trees[0]
+    return proof
 
 
 def prepare(root, key, pin):

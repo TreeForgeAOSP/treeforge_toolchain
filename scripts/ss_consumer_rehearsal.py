@@ -32,6 +32,10 @@ def rehearse(name, kind, row, entry):
                 if path.is_symlink():
                     require(path.resolve(strict=True).is_relative_to(root), "escaped Bootstrap link")
             require((root / "system/bin/linker64").is_file(), "missing Bootstrap interpreter")
+            if entry.get("measure_tree"):
+                pin = bootstrap.provider_tree_sha256(root)
+                bootstrap._verify_tree(root, {"materialized_tree_sha256": pin})
+                print("BOOTSTRAP_TREE_SHA256=" + pin, flush=True)
         elif kind == "PP_JSON":
             pp._safe_extract(archive=archive, destination=dest)
             root = pp._normalized_payload_root(dest, required_files=tuple(entry["required_files"]),
@@ -41,6 +45,9 @@ def rehearse(name, kind, row, entry):
             record = dict(entry["current"], release_tag="LOCAL-REHEARSAL",
                           archive_sha256=row["candidate_sha256"], required_files=entry["required_files"],
                           required_runtime_files=entry["required_runtime_files"])
+            if entry.get("check_cache"):
+                require(pp._provider_root(name=name, record=record).name.endswith(row["candidate_sha256"]),
+                        "install revision-aware PP cache support first")
             marker = root / ".treeforge-release.json"
             marker.write_text(json.dumps(dict(record, provider=name,
                                                public_repository="TreeForgeAOSP/treeforge_toolchain")))

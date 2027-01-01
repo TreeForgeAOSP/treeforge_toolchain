@@ -98,7 +98,23 @@ parser.add_argument("--prepare-ss-release", nargs=2, metavar=("QUALIFICATION_ID"
                     help="Prepare local source and notice archives and rehearse consumers in Bubblewrap")
 parser.add_argument("--stage-ss-release", nargs=2, metavar=("PREPARATION_ID", "SUMS_SHA256"),
                     help="Package isolated release assets, rehearse consumers and query GitHub tags (no publishing)")
+parser.add_argument("--publish-ss-batch", nargs=2, metavar=("BATCH_ID", "SUMS_SHA256"),
+                    help="Verify SS batch; require explicit distribution clearance and publication approval")
+parser.add_argument("--verify-ss-batch", nargs=2, metavar=("BATCH_ID", "SUMS_SHA256"),
+                    help="Read back a published SS batch without remote writes")
 args = parser.parse_args()
+if args.publish_ss_batch or args.verify_ss_batch:
+    mode = "publish_ss_batch" if args.publish_ss_batch else "verify_ss_batch"
+    if any(value for key, value in vars(args).items() if key != mode):
+        parser.error("SS batch operations must be used alone")
+    import tarfile
+    from ss_publish import publish
+    try:
+        publish(ROOT, *getattr(args, mode), verify_only=bool(args.verify_ss_batch))
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError, EOFError, tarfile.TarError,
+            subprocess.SubprocessError) as exc:
+        raise SystemExit("SS_BATCH_STOP=" + str(exc) + "\nKeep the batch and any remote drafts. No automatic rollback.")
+    raise SystemExit(0)
 if args.stage_ss_release is not None:
     if any(value for key, value in vars(args).items() if key != "stage_ss_release"):
         parser.error("--stage-ss-release must be used alone")
