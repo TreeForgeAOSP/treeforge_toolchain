@@ -84,7 +84,7 @@ def measure(root, key, pin, trial=None):
         check(not failed, "incomplete size trials: " + ", ".join(failed))
         print("SS_SIZE_MATRIX=MEASURED ONLY; NO PROMOTION OR DEVICE WRITES")
         return
-    check(trial in (None, "--short-help", *variants), "unknown fit variant")
+    check(trial in (None, "--short-help", "--compare-dec12", *variants), "unknown fit variant")
     check(re.fullmatch("[0-9a-f]{32}", key) and re.fullmatch("[0-9a-f]{64}", pin),
           "expected candidate ID and candidate-index SHA256")
     base = root / "out/ss-package-preview" / key
@@ -167,6 +167,10 @@ def measure(root, key, pin, trial=None):
         check(0 < maximum < PARTITION and packed > ramdisk.stat().st_size > 0, "invalid image dimensions")
         print(f"SS_BOOTSTRAP_TREE={tree_pin} SECOND_STRIP=NO RAMDISK={ramdisk.stat().st_size}")
         print(f"PACKED={packed} AVB_MAX={maximum} HEADROOM={maximum-packed}")
+        if trial == "--compare-dec12":
+            from ss_bootstrap_compare import compare
+            compare(bootstrap, runtime)
+            return
         if trial in variants:
             margin = maximum - packed
             print(f"SS_SIZE_RESULT={trial} PACKED={packed} HEADROOM={margin} "
