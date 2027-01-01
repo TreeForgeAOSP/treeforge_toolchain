@@ -170,6 +170,10 @@ def audit(root, run):
             seen.add(name)
             if compare(base, name, row, reports[name], consumer):
                 gaps.add(name)
+    from ss_migration_checks import debugfs, decisions, references
+    debugfs(base, reports["debugfs"], lock["providers"]["debugfs"])
+    decisions(base, reports)
+    references(root, base, reports.keys() - seen, reports, compliance)
     print("OUTSIDE_SCANNED_CONTRACTS=" + ",".join(sorted(reports.keys() - seen)))
     print("MIGRATION_REVIEW=COMPLETE ARCHIVES=" + str(len(reports)), "MAPPED=" + str(len(seen)),
           "PATH_OR_MODE_GAPS=" + str(len(gaps)), "PINS_CHANGED=NO RELEASE_ELIGIBLE=NO")
