@@ -81,11 +81,11 @@ if [[ "$BACKEND" == ss && "$#" == 1 && ( "$1" == --candidate-set || "$1" == --fi
     opts=(--ss)
     if [[ "$FETCH_REFERENCE" == yes ]]; then opts+=(--fetch-reference); fi
     failed=0
-    modules=(adb lpmake fastboot fec fastbootd debugfs resize2fs)
+    modules=(adb lpmake fastboot fec fastbootd debugfs resize2fs com.android.adbd)
     if [[ "$1" == --filesystem-set ]]; then modules=(debugfs resize2fs); fi
     for name in "${modules[@]}"; do
         kind=host
-        if [[ "$name" == fastbootd ]]; then kind=runtime; fi
+        if [[ "$name" == fastbootd || "$name" == com.android.adbd ]]; then kind=runtime; fi
         if ! bash "$SCRIPT_DIR/build-reference" "${opts[@]}" "$kind" "$name"; then
             printf 'SS_REFERENCE_FAILED=%s\n' "$name" >&2
             failed=1
@@ -185,11 +185,11 @@ PRODUCT="${META[4]}"
 
 echo "TREEFORGE_REFERENCE_BACKEND=$BACKEND"
 if [[ "$BACKEND" == ss ]]; then
-    exec python3 -B - "$ROOT" "$SS_ROOT" "$MODE" "$MODULE" "$SOURCE_PATH" "$SOURCE_REVISION" "$SOURCE_PROJECT" "$REFERENCE_CHECKOUT" "$FETCH_REFERENCE" <<'SS_REFERENCE'
+    exec python3 -B - "$ROOT" "$SS_ROOT" "$MODE" "$MODULE" "$SOURCE_PATH" "$SOURCE_REVISION" "$SOURCE_PROJECT" "$REFERENCE_CHECKOUT" "$FETCH_REFERENCE" "$PRODUCT" <<'SS_REFERENCE'
 import fcntl, hashlib, json, os, subprocess, sys, tempfile, uuid
 from pathlib import Path
 root, ss = (Path(v).resolve(strict=True) for v in sys.argv[1:3])
-kind, name, project, revision, upstream, reference, fetch = sys.argv[3:]
+kind, name, project, revision, upstream, reference, fetch, product = sys.argv[3:]
 sys.path.insert(0, str(root / "scripts"))
 from ss_probe import inspect, snapshot
 from ss_development import PROFILE, PYTHON, need, recovery_closure
@@ -214,7 +214,11 @@ try:
         scratch = tempfile.TemporaryDirectory(dir=output, prefix="ss-e2fs-")
         private = Path(scratch.name)
     tree, file_count, stages = checked_tree()
-    need(name != "com.android.adbd", "APEX reference requires explicit --aosp; no executable substitution")
+    apex = name == "com.android.adbd"
+    if apex:
+        from ss_apex_candidate import verify, PRODUCT, APEX
+        need(kind == "runtime" and product == PRODUCT and project == "packages/modules/adb",
+             "unexpected adbd APEX matrix selection")
     home = root / "out/ss-reference" / kind / name
     runs = home / "runs"
     runs.mkdir(parents=True, exist_ok=True)
@@ -228,6 +232,10 @@ try:
         if kind == "host":
             flags = ["--host", "--export-host", payload]
             exe = payload / "host/linux-x86/bin" / name
+        elif apex:
+            flags = ["--standalone", "--arch", "arm64", "--api", "35",
+                     "--native-product", product, "--export-apex", payload]
+            exe = payload / APEX
         else:
             flags = ["--standalone", "--arch", "arm64", "--api", "35",
                      "--native-product", PROFILE, "--export-runtime" if closure else "--export-bin", payload]
@@ -256,13 +264,20 @@ try:
             shutil.copy2(src, exe)
         files = {str(k): v for k,v in snapshot(payload).items()}
         entry = str(exe.relative_to(payload))
-        if kind == "runtime" and entry in files:
-            exe.chmod(0o755)
-        need(entry in files and os.access(exe, os.X_OK), "missing reference executable")
-        if kind == "host" and name in PYTHON:
-            need(exe.read_bytes().startswith(b"#!/usr/bin/python3"), "invalid reference launcher")
+        if apex:
+            need(set(payload.iterdir()) == {exe, payload / "manifest.json"}, "unexpected APEX export")
+            evidence = verify(exe, payload / "manifest.json", sources / "aosp")
+            need(files[entry] == evidence["apex"] and files["manifest.json"] == evidence["receipt_sha256"],
+                 "APEX changed during qualification")
+            print("SS_APEX_INPUT=PASS VERSION=", evidence["version"], "NATIVE=", evidence["native_count"])
         else:
-            need(inspect(exe, 62 if kind == "host" else 183) == files[entry], "invalid reference ELF")
+            if kind == "runtime" and entry in files:
+                exe.chmod(0o755)
+            need(entry in files and os.access(exe, os.X_OK), "missing reference executable")
+            if kind == "host" and name in PYTHON:
+                need(exe.read_bytes().startswith(b"#!/usr/bin/python3"), "invalid reference launcher")
+            else:
+                need(inspect(exe, 62 if kind == "host" else 183) == files[entry], "invalid reference ELF")
         if name == "adb":
             need(b"treeforge_host_identity" not in exe.read_bytes(), "patched ADB is not a stock reference")
         record = dict(schema="treeforge.ss.reference.v1", backend="ss", module=name, kind=kind,
@@ -270,6 +285,8 @@ try:
                       executable=entry, files=files, run=key,
                       launcher_sha256=hashlib.sha256((ss/"ss.sh").read_bytes()).hexdigest(),
                       release_eligible=False)
+        if apex:
+            record.update(artifact=record.pop("executable"), apex_evidence=evidence)
         if isolated:
             need(not stages, "unmodified e2fsprogs required")
             record["pristine_archive_sha256"] = hashlib.sha256((private / "e2fsprogs.tar").read_bytes()).hexdigest()

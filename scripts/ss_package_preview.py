@@ -54,7 +54,8 @@ def collect(root, ss, dest, kind, name, line, pins):
     raw = meta.read_bytes()
     record = json.loads(raw)
     payload = run / "payload"
-    entry = binary(kind, name)
+    apex = (line, kind, name) == ("reference", "runtime", "com.android.adbd")
+    entry = Path(name + ".apex") if apex else binary(kind, name)
     need(payload.is_dir() and not payload.is_symlink(), "linked or absent payload")
     need(record["launcher_sha256"] == digest(ss / "ss.sh"), "SS launcher changed; rebuild " + name)
     if line == "development":
@@ -64,11 +65,12 @@ def collect(root, ss, dest, kind, name, line, pins):
         need(record["schema"] == "treeforge.ss.reference.v1" and record["backend"] == "ss"
              and record["kind"] == kind and record["module"] == name
              and record["release_eligible"] is False and record["run"] == run.name
-             and record["executable"] == str(entry), "reference identity mismatch")
+             and record["artifact" if apex else "executable"] == str(entry), "reference identity mismatch")
         project = record["source"]
         owners = {("host", "adb"): "packages/modules/adb", ("host", "lpmake"): "system/extras",
                   ("host", "fec"): "system/extras", ("host", "fastboot"): "system/core",
                   ("runtime", "fastbootd"): "system/core",
+                  ("runtime", "com.android.adbd"): "packages/modules/adb",
                   ("runtime", "adbd.recovery"): "packages/modules/adb",
                   ("host", "debugfs"): "external/e2fsprogs",
                   ("host", "resize2fs"): "external/e2fsprogs"}
@@ -94,14 +96,20 @@ def collect(root, ss, dest, kind, name, line, pins):
     copy = target / "payload"
     shutil.copytree(payload, copy, symlinks=True)
     exe = copy / entry
-    need(files(copy) == record["files"] and os.access(exe, os.X_OK), "staged payload drift")
-    if kind == "host" and name in PYTHON:
+    need(files(copy) == record["files"] and (apex or os.access(exe, os.X_OK)), "staged payload drift")
+    if apex:
+        from ss_apex_candidate import verify as check_apex
+        need(set(copy.iterdir()) == {exe, copy / "manifest.json"}, "unexpected APEX export")
+        evidence = check_apex(exe, copy / "manifest.json", ss / "sources/aosp")
+        need(evidence == record["apex_evidence"], "retained APEX evidence changed")
+        deps = dict(interpreter=None, needed=[], apex_evidence=evidence)
+    elif kind == "host" and name in PYTHON:
         need(exe.read_bytes().startswith(b"#!/usr/bin/python3"), "invalid Python launcher")
         deps = dict(interpreter="/usr/bin/python3", needed=[])
     else:
         need(inspect(exe, 62 if kind == "host" else 183) == record["files"][str(entry)], "ELF mismatch")
         deps = dependencies(exe)
-    if kind == "runtime":
+    if kind == "runtime" and not apex:
         if name in TARGETS or (line == "reference" and name == "adbd.recovery"):
             row = recovery_closure(copy, name)
             need(row == record.get("recovery_closure"), "copied closure mismatch: " + name)
@@ -114,7 +122,8 @@ def collect(root, ss, dest, kind, name, line, pins):
     need(link.resolve(strict=True) == run and meta.read_bytes() == raw and files(payload) == record["files"],
          "provider changed during staging")
     (target / "provider.json").write_bytes(raw)
-    return dict(line=line, kind=kind, module=name, run=run.name, executable=str(entry),
+    return dict(line=line, kind=kind, module=name, run=run.name,
+                **({"artifact": str(entry)} if apex else {"executable": str(entry)}),
                 sha256=digest(exe), manifest_sha256=digest(target / "provider.json"), **deps)
 
 
@@ -144,7 +153,7 @@ def preview(root, *, assemble=None):
             pair = [root / "out/ss-reference/host" / n / "current" for n in ("debugfs", "resize2fs")]
             if assemble is not None and any(p.exists() or p.is_symlink() for p in pair):
                 need(all(p.is_symlink() for p in pair), "incomplete e2fsprogs pair; rebuild --filesystem-set")
-            for kind, module in (("runtime", "adbd.recovery"), ("host", "debugfs"), ("host", "resize2fs")):
+            for kind, module in (("runtime", "com.android.adbd"), ("runtime", "adbd.recovery"), ("host", "debugfs"), ("host", "resize2fs")):
                 current = root / "out/ss-reference" / kind / module / "current"
                 if current.is_symlink() or current.exists():
                     targets.append(("reference", kind, module))
