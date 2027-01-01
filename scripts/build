@@ -28,6 +28,7 @@ Usage:
   ./scripts/build --ss-test [all|host|runtime] [MODULE ...] (isolated probes)
   ./scripts/build --ss-runtime-check [MODULE ...] (four Recovery closures by default)
   ./scripts/build --ss-runtime-evidence (refresh six SS runtimes and check candidate archives)
+  ./scripts/build --ss-bootstrap-fit RUN_ID INDEX_SHA256 (scratch init_boot size check only)
   ./scripts/build [--ss] host|runtime [MODULE ...] (default: retained SS development providers)
   ./scripts/build --aosp host|runtime [MODULE] (traditional product build, no SS required)
   ./scripts/build --ss-check [vabc] (default: lpdump and promotion tests; vabc: compare runtime exports)
@@ -163,6 +164,11 @@ update(bp, old_bp, new_bp)
 update(staged, old_src, new_src)
 __TREEFORGE_STAGE_RECOVERY_ADB__
 }
+
+if [[ "${1:-}" == --ss-bootstrap-fit ]]; then
+    [[ $# == 3 ]] || fail "usage: --ss-bootstrap-fit RUN_ID INDEX_SHA256"
+    exec python3 -B "$SCRIPT_DIR/ss_bootstrap_fit.py" "$ROOT" "$2" "$3"
+fi
 
 if [[ "${1:-}" == --ss-runtime-evidence ]]; then
     [[ $# == 1 ]] || fail "usage: --ss-runtime-evidence"
