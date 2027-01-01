@@ -43,6 +43,13 @@ def smoke(base, reports, tmp):
     check(sandbox, "Bubblewrap required for isolated debugfs test")
     work = tmp / "work"
     work.mkdir()
+    # Never import host e2fsprogs defaults: newer hosts enable features
+    # unsupported by the pinned Android formatter (e.g. orphan_file).
+    config = tmp / "fixture-mke2fs.conf"
+    config.write_text("[defaults]\n"
+                      "    base_features = sparse_super,large_file,filetype,dir_index,ext_attr\n"
+                      "    blocksize = 4096\n    inode_size = 256\n    inode_ratio = 16384\n"
+                      "[fs_types]\n    ext4 = {\n        features = has_journal,extent\n    }\n")
     marker = "TF" + uuid.uuid4().hex[:12]
     image = work / "fixture.img"
     with image.open("xb") as f:
@@ -57,8 +64,10 @@ def smoke(base, reports, tmp):
                "--clearenv", "--setenv", "LC_ALL", "C", "--setenv", "PATH", "/tools/bin",
                "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
         if provider == "ext4-tools":
-            cmd += ["--setenv", "LD_LIBRARY_PATH", "/tools/lib64"]
-        for folder in ("/usr", "/lib", "/lib64", "/etc/mke2fs.conf"):
+            cmd += ["--setenv", "LD_LIBRARY_PATH", "/tools/lib64",
+                    "--ro-bind", str(config), "/etc/mke2fs.conf",
+                    "--setenv", "MKE2FS_CONFIG", "/etc/mke2fs.conf"]
+        for folder in ("/usr", "/lib", "/lib64"):
             if Path(folder).exists():
                 cmd += ["--ro-bind", folder, folder]
         cmd += ["--ro-bind", str(tmp / provider / "payload"), "/tools",
@@ -79,6 +88,11 @@ def smoke(base, reports, tmp):
         check(loaded.get(Path(rel).name) == "/tools/" + rel, "host library substitution: " + rel)
     run("ext4-tools", ["/tools/bin/mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096",
                        "-L", marker, "/work/fixture.img"], True)
+    with image.open("rb") as stream:
+        stream.seek(1024)
+        sb = stream.read(1024)
+    check(sb[56:58] == bytes.fromhex("53ef") and sb[120:136].rstrip(bytes(1)) == marker.encode()
+          and int.from_bytes(sb[96:100], "little") & 0x40, "invalid ext4 fixture or missing extents")
     before = digest(image)
     output, err = run("debugfs", ["/tools/bin/debugfs", "-R", "stats", "/work/fixture.img"])
     check(re.search(r"(?m)^Filesystem volume name:\s*" + marker + r"\s*$", output)
@@ -119,6 +133,84 @@ def package_evidence(base, name, row, dest):
                 checkshare=doc["checkshare"], clearance=False)
 
 
+def release_plan(root, dest, reports, evidence, libs):
+    """Create review inputs, not installable locks. Final hashes must come from published bytes."""
+    from ss_migration_review import specs
+    pp = root.parent / "pixel_partitioner/src/pixel_partitioner"
+    locks = read(pp / "data/provider-releases.json")["providers"]
+    explicit = specs(pp / "providers/treeforge_toolchain.py")
+    bootstrap = read(root.parent / "treeforge_bootstrap/provider-contract.json")["providers"]
+    plan = {}
+    for name, report in sorted(reports.items()):
+        proposed = dict(archive=report["archive"], candidate_sha256=report["archive_sha256"],
+                        source_commit=report["source_commit"], backend=report["backend"],
+                        release_tag=None, final_archive_sha256=None, approved=False,
+                        blockers=report["blockers"], consumers={})
+        binaries = {x["path"]: x["sha256"] for x in report["executables"]}
+        runtime = {x["path"]: x.get("sha256") for x in report["runtime_files"]}
+        if name in locks:
+            prev = locks[name]
+            check(set(prev["required_files"]) <= binaries.keys(), "PP executable mismatch: " + name)
+            paths = sorted(runtime)
+            if name == "debugfs":
+                check(paths == libs, "debugfs runtime draft mismatch")
+            proposed["consumers"]["PP_JSON"] = dict(current=prev, required_files=sorted(binaries),
+                required_runtime_files=paths, candidate_executables=binaries, apply=False)
+        if name in explicit:
+            prev = explicit[name]
+            proposed["consumers"]["PP_PYTHON"] = dict(current=prev,
+                candidate_executable_sha256=binaries["bin/" + prev["executable"]],
+                required_runtime_files=sorted(runtime), apply=False)
+        if name == "treeforge-bootstrap-adbd":
+            proposed["consumers"]["BOOTSTRAP"] = dict(current=bootstrap[name],
+                candidate_runtime_sha256=binaries["rootfs/system/bin/" + name],
+                materialized_tree_sha256=None, rebuild_required=True, apply=False)
+        if name == "ext4-tools":
+            proposed["route"] = "retain existing pinned Google input; no new redistribution assumed"
+        elif name in evidence:
+            proposed["route"] = "runtime source and notice review; verify consumer composition"
+        elif report.get("static_evidence"):
+            proposed["route"] = "separate static source and rebuild review"
+        elif name == "aosp-adbd":
+            proposed["route"] = "separate APEX trust, activation and source review"
+        else:
+            proposed["route"] = "verify source coverage and host redistribution terms"
+        plan[name] = proposed
+
+    groups = {}
+    for name, row in evidence.items():
+        for entry in row["obligations"]:
+            key = (entry["project"], entry["revision"], entry["module"], tuple(entry["conditions"]))
+            groups.setdefault(key, []).append(name)
+    obligations = [dict(project=k[0], revision=k[1], module=k[2], conditions=k[3],
+                        providers=sorted(set(v))) for k, v in groups.items()]
+    routes = {
+        "nspr": "Proposed MPL 1.1 compliance for prtime files, retaining alternative notices. "
+                "Confirm covered source, changes, notices and access alongside binaries.",
+        "zstd": "Use BSD only where upstream offers that alternative. Retain license, "
+                "disclaimers and separate divsufsort notice; review exceptions.",
+        "selinux": "Preserve libselinux public-domain statement and disclaimer. "
+                   "Check file-specific exceptions for both shared and static inputs.",
+        "chrome": "Retain Chromium and third-party notices including ICU and annotations. "
+                  "Handle NSPR separately.",
+        "fec": "Preserve LGPL notices and corresponding source. Confirm modifications, "
+               "rebuild instructions and a usable replacement or relinking path for recipients.",
+        "aidl": "Keep interface and generator notices with generated outputs. "
+                "Confirm applicable output terms; do not assign SPDX by inheritance."
+    }
+    result = dict(schema="treeforge.ss.release-plan.v1", providers=plan,
+                  source_conditions=obligations, proposed_routes=routes,
+                  license_elections=[], publish=False, apply=False,
+                  order=["confirm distribution rights and source completeness",
+                         "build release archives from approved commit and verify again",
+                         "reserve unused tags, publish and verify remote bytes",
+                         "update PP and rebuild Bootstrap from final pins; test before rollout"])
+    (dest / "release-plan.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print("RELEASE_DRAFT=READY PROVIDERS=" + str(len(plan)),
+          "CONSUMERS=" + str(sum(len(p["consumers"]) for p in plan.values())),
+          "PUBLISH=NO PINS_CHANGED=NO")
+
+
 def finish(root, run, pin):
     check(re.fullmatch("[0-9a-f]{32}", run) and re.fullmatch("[0-9a-f]{64}", pin),
           "expected preview ID and independently recorded index digest")
@@ -147,6 +239,8 @@ def finish(root, run, pin):
         check(len(evidence) == 6, "incomplete runtime evidence")
         print("RUNTIME_KITS=PASS COUNT=6 CLEARANCE=NO", flush=True)
         libs = smoke(base, reports, stage)
+        release_plan(root, dest, reports, evidence, libs)
+        shutil.copyfile(stage / "fixture-mke2fs.conf", dest / "fixture-mke2fs.conf")
         debug = reports["debugfs"]
         draft = dict(required_files=["bin/debugfs"], required_runtime_files=libs,
                      candidate_archive_sha256=debug["archive_sha256"],
@@ -160,6 +254,7 @@ def finish(root, run, pin):
         (dest / "summary.json").write_text(json.dumps(summary, sort_keys=True, indent=2) + "\n")
         (dest / "REVIEW.md").write_text(
             "# Local candidate qualification — not for publication\n\n"
+            "release-plan.json lists proposed distribution routes and unapplied consumer changes.\n"
             "summary.json binds the candidate index, debugfs draft and six runtime evidence kits. "
             "migration.txt records grouped decisions and consumer gaps. No active lock was updated.\n\n"
             "* NSPR: retain all alternatives and original notices. Review MPL 1.1 for the covered "
